@@ -17,13 +17,16 @@ known-answer vectors in `test/vectors.ts`.
 
 The endpoints do the cryptography (`protocol/crypto.ts`, `protocol/session.ts`):
 
-- **Pairing:** the Mac shows a QR code holding a one-time 16-byte code, valid for 5
-  minutes, plus its public key. The code never reaches the relay; it's used as a
-  pre-shared key, so a relay can't pair itself in between.
-- **Sessions:** each connection does an X25519 handshake (static and ephemeral keys,
-  Noise-KK-like `es+ee+se`), then derives AES-256-GCM keys with HKDF-SHA256, one per
-  direction. Records carry counters, and each side accepts only the next one, so a
-  relay can't replay, reorder or drop records unnoticed.
+- **Pairing:** the Mac shows a QR code holding a one-time 32-byte (256-bit) code, valid
+  for 5 minutes, plus its public key. The code never reaches the relay; it's used as a
+  pre-shared key, so a relay can't pair itself in between, and both sides derive a 32-byte
+  long-term pair PSK from it.
+- **Sessions:** each connection does a hybrid post-quantum handshake combining X25519
+  (static and ephemeral keys, Noise-KK-like `es+ee+se`), an ephemeral **ML-KEM-768**
+  (NIST FIPS 203) key encapsulation, and (for newly paired devices) the 256-bit pair PSK,
+  then derives AES-256-GCM keys with HKDF-SHA256, one per direction. Records carry
+  counters, and each side accepts only the next one, so a relay can't replay, reorder or
+  drop records unnoticed.
 
 A relay operator **can't** read or change what you type, your terminal output, your
 agent conversations, approvals, URLs, or your Mac's or phone's names. It **can** see

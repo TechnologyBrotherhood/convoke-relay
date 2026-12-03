@@ -1,6 +1,7 @@
 // Known-answer vectors from the TypeScript protocol, for other implementations (the
-// iOS app's ConvokeKit) to reproduce byte for byte: node test/vectors.ts > vectors.json
-import { b64u, Channel, hostFingerprint, hostIdFor, keyId, openPush, sealPush, unb64u } from '../protocol/crypto.ts'
+// iOS app's ConvokeKit, and convoke-cli in Go) to reproduce byte for byte:
+// node test/vectors.ts > vectors.json
+import { b64u, Channel, derivePairingPsk, hostFingerprint, hostIdFor, keyId, MLKEM768_CT_BYTES, MLKEM768_PUB_BYTES, openPush, sealPush, sessionKeysV3, unb64u } from '../protocol/crypto.ts'
 
 const bytes = (n: number, seed: number): Uint8Array<ArrayBuffer> => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff)
 const sendKey = bytes(32, 1)
@@ -22,6 +23,65 @@ const alert = { title: 'Wikipen: Blog post SEO', body: 'Claude needs your permis
 const push = { key: b64u(pushKey), alert, sealed: await sealPush(pushKey, alert, bytes(12, 5)) }
 if (JSON.stringify(await openPush(pushKey, push.sealed)) !== JSON.stringify(alert)) throw new Error('push vector does not open')
 
+// Pair-time post-quantum PSK derivation vector.
+const pskInputs = { shared: bytes(32, 10), code: bytes(32, 11), ce: bytes(32, 12), clientPub: bytes(32, 13), hostPub: bytes(32, 14) }
+const derivedPsk = await derivePairingPsk(pskInputs.shared, pskInputs.code, pskInputs.ce, pskInputs.clientPub, pskInputs.hostPub)
+const pairingPsk = {
+  shared: b64u(pskInputs.shared),
+  code: b64u(pskInputs.code),
+  ce: b64u(pskInputs.ce),
+  clientPub: b64u(pskInputs.clientPub),
+  hostPub: b64u(pskInputs.hostPub),
+  psk: b64u(derivedPsk)
+}
+
+// Hybrid X25519 + ML-KEM-768 session key derivation vectors (both without and with pair PSK).
+const es = bytes(32, 20)
+const ee = bytes(32, 21)
+const se = bytes(32, 22)
+const pqss = bytes(32, 23)
+const cid = await keyId(pskInputs.clientPub)
+const ce = bytes(32, 24)
+const he = bytes(32, 25)
+const hostPub = bytes(32, 26)
+const pqe = bytes(MLKEM768_PUB_BYTES, 27)
+const pqct = bytes(MLKEM768_CT_BYTES, 28)
+const kV3 = await sessionKeysV3(es, ee, se, pqss, cid, ce, he, hostPub, pqe, pqct)
+const kV3Psk = await sessionKeysV3(es, ee, se, pqss, cid, ce, he, hostPub, pqe, pqct, derivedPsk)
+const sessionV3 = {
+  es: b64u(es),
+  ee: b64u(ee),
+  se: b64u(se),
+  pqss: b64u(pqss),
+  cid,
+  ce: b64u(ce),
+  he: b64u(he),
+  hostPub: b64u(hostPub),
+  pqe: b64u(pqe),
+  pqct: b64u(pqct),
+  psk: b64u(derivedPsk),
+  c2h: b64u(kV3.c2h),
+  h2c: b64u(kV3.h2c),
+  c2hPsk: b64u(kV3Psk.c2h),
+  h2cPsk: b64u(kV3Psk.h2c)
+}
+
 process.stdout.write(
-  JSON.stringify({ sendKey: b64u(sendKey), recvKey: b64u(recvKey), pub: b64u(pub), keyId: await keyId(pub), hostId: await hostIdFor(pub), fingerprint: await hostFingerprint(pub), records, roundTrip: b64u(unb64u(b64u(pub))), push }, null, 2) + '\n'
+  JSON.stringify(
+    {
+      sendKey: b64u(sendKey),
+      recvKey: b64u(recvKey),
+      pub: b64u(pub),
+      keyId: await keyId(pub),
+      hostId: await hostIdFor(pub),
+      fingerprint: await hostFingerprint(pub),
+      records,
+      roundTrip: b64u(unb64u(b64u(pub))),
+      push,
+      pairingPsk,
+      sessionV3
+    },
+    null,
+    2
+  ) + '\n'
 )

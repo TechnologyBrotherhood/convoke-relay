@@ -155,6 +155,7 @@ test("a hello for an unknown device looks like one for a known device that hasn'
   const unknown = f.to(2)
   assert.deepEqual(unknown.map((m) => m.t), known.map((m) => m.t), 'the same frames')
   assert.deepEqual(Object.keys(unknown[0]).sort(), Object.keys(known[0]).sort())
+  assert.equal(unknown[0].pqct.length, known[0].pqct.length, 'the same ML-KEM ciphertext size')
   assert.equal(unknown[0].box.length, known[0].box.length, 'the same size')
   assert.equal(f.kicked(2), false, 'not kicked straight away (that would tell)')
   await assert.rejects(strange.finish(unknown[0]), 'the decoy welcome does not open')
@@ -315,12 +316,15 @@ test('a device paired with an approval-required code gets no session until appro
   await f.deliver(1, p.message)
   assert.equal(f.paired.length, 1)
   assert.equal(f.paired[0].pending, true)
+  const { psk } = await p.finish(f.to(1).find((m) => m.t === 'pair-ok'))
+  assert.ok(psk && psk.length === 32)
+  assert.equal(f.paired[0].psk, b64u(psk))
   // While pending it's told so only after proving its key, and gets no session.
   const h = f.host as any
   const clients = [f.device, f.paired[0]]
   h.opts.clients = () => clients
   await f.open(2)
-  const start = await sessionClientStart(newKey, f.key.publicKey)
+  const start = await sessionClientStart(newKey, f.key.publicKey, psk)
   await f.deliver(2, start.message)
   assert.equal(f.to(2).some((m) => m.t === 'error'), false, 'nothing said before the key is proved')
   const ch = (await start.finish(f.to(2).find((m) => m.t === 'hello-ok'))).channel
@@ -330,7 +334,7 @@ test('a device paired with an approval-required code gets no session until appro
   // Approved: it connects.
   clients[1] = { ...clients[1], pending: false }
   await f.open(3)
-  const again = await sessionClientStart(newKey, f.key.publicKey)
+  const again = await sessionClientStart(newKey, f.key.publicKey, psk)
   await f.deliver(3, again.message)
   const ch3 = (await again.finish(f.to(3).find((m) => m.t === 'hello-ok'))).channel
   await f.deliver(3, { t: 'rec', r: await ch3.seal({ t: 'ping' }) })
@@ -399,15 +403,22 @@ test('a hello hides the device id from the relay; a cleartext (v1) hello is refu
   await f.deliver(2, { t: 'hello', ce: old.message.ce, cid: f.device.cid })
   assert.ok(f.kicked(2))
   assert.equal(f.to(2).some((m) => m.t === 'hello-ok'), false)
+  // Classical v2 hello (encrypted cidBox, but missing ML-KEM pqe) is refused too.
+  await f.open(3)
+  await f.deliver(3, { t: 'hello', ce: old.message.ce, cidBox: old.message.cidBox })
+  assert.ok(f.kicked(3))
+  assert.equal(f.to(3).some((m) => m.t === 'hello-ok'), false)
   f.stop()
 })
 
-test('every hello has a fresh ephemeral key and nonce (CONVOKE-47)', async () => {
+test('every hello has a fresh ephemeral X25519 key, ML-KEM key and nonce (CONVOKE-47)', async () => {
   const f = await fixture()
   const hellos = await Promise.all(Array.from({ length: 8 }, () => sessionClientStart(f.deviceKey, f.key.publicKey)))
   const ces = new Set(hellos.map((h) => h.message.ce))
+  const pqes = new Set(hellos.map((h) => h.message.pqe))
   const ivs = new Set(hellos.map((h) => b64u(unb64u(h.message.cidBox).subarray(0, 12))))
   assert.equal(ces.size, 8)
+  assert.equal(pqes.size, 8)
   assert.equal(ivs.size, 8)
   assert.ok([...ivs].every((iv) => iv !== b64u(new Uint8Array(12))), 'never the all-zero nonce')
   f.stop()

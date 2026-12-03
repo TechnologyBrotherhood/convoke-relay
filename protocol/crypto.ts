@@ -1,12 +1,14 @@
-// End-to-end encryption between a Convoke host (the Mac) and a client (phone/web),
-// using only WebCrypto so the same code runs in Electron, browsers and Node.
+// End-to-end encryption between a Convoke host (Mac / Linux server) and a client (iPhone / Mac).
 //
-//   keys      X25519 static key per device, plus ephemeral keys per session
-//   pairing   one-time code (from the QR) as a PSK; client sends its static key
-//   session   Noise-KK-like: es + ee + se → HKDF → one AES-256-GCM key per direction
+//   keys      X25519 static key per device, plus ephemeral X25519 + ML-KEM-768 keys per session
+//   pairing   32-byte (256-bit) one-time code from the QR as a PSK; derives a 32-byte pair PSK
+//   session   hybrid X25519 (es + ee + se) + ML-KEM-768 (+ optional 256-bit pair PSK)
+//             → HKDF-SHA256 → one AES-256-GCM key per direction
 //   records   12-byte nonce = 4 zero bytes + 64-bit counter; receivers reject replays
 //
 // The relay only ever sees ciphertext and routing ids.
+
+import { createPublicKey, decapsulate, encapsulate, generateKeyPairSync, type KeyObject } from 'node:crypto'
 
 const subtle = globalThis.crypto.subtle
 
@@ -40,6 +42,12 @@ function concat(...parts: Bytes[]): Bytes {
     out.set(p, o)
     o += p.length
   }
+  return out
+}
+
+function toBytes(b: Uint8Array): Bytes {
+  const out = new Uint8Array(b.length)
+  out.set(b)
   return out
 }
 
@@ -94,6 +102,65 @@ async function dh(priv: CryptoKey, pubRaw: Bytes): Promise<Bytes> {
   }
   if (shared.every((b) => b === 0)) throw new CryptoError('low-order public key')
   return shared
+}
+
+// --- ML-KEM-768 (NIST FIPS 203) -----------------------------------------------------
+
+export const MLKEM768_PUB_BYTES = 1184
+export const MLKEM768_CT_BYTES = 1088
+export const MLKEM768_SS_BYTES = 32
+
+/** Fixed ASN.1 DER SubjectPublicKeyInfo prefix for ML-KEM-768 (OID 2.16.840.1.101.3.4.4.2). */
+const MLKEM768_SPKI_PREFIX = Buffer.from('308204b2300b0609608648016503040402038204a100', 'hex')
+
+interface MlkemKeyPair {
+  privateKey: KeyObject
+  publicKey: Bytes // raw 1184-byte FIPS 203 encapsulation key
+}
+
+function mlkemGenerateKeyPair(): MlkemKeyPair {
+  const { publicKey, privateKey } = generateKeyPairSync('ml-kem-768')
+  const spki = publicKey.export({ type: 'spki', format: 'der' })
+  if (spki.length !== MLKEM768_SPKI_PREFIX.length + MLKEM768_PUB_BYTES) {
+    throw new CryptoError('unexpected ML-KEM-768 key size')
+  }
+  return { privateKey, publicKey: toBytes(spki.subarray(MLKEM768_SPKI_PREFIX.length)) }
+}
+
+function mlkemImportPublicKey(raw: Bytes): KeyObject {
+  if (raw.length !== MLKEM768_PUB_BYTES) throw new CryptoError('bad ML-KEM public key')
+  try {
+    return createPublicKey({ key: Buffer.concat([MLKEM768_SPKI_PREFIX, raw]), format: 'der', type: 'spki' })
+  } catch {
+    throw new CryptoError('bad ML-KEM public key')
+  }
+}
+
+/** Validate a raw 1184-byte FIPS 203 ML-KEM-768 encapsulation key and encapsulate a 32-byte shared secret. */
+export function mlkemEncapsulate(pubRaw: Bytes): { ciphertext: Bytes; sharedSecret: Bytes } {
+  const pub = mlkemImportPublicKey(pubRaw)
+  try {
+    const { ciphertext, sharedKey } = encapsulate(pub)
+    if (ciphertext.length !== MLKEM768_CT_BYTES || sharedKey.length !== MLKEM768_SS_BYTES) {
+      throw new CryptoError('bad ML-KEM encapsulation')
+    }
+    return { ciphertext: toBytes(ciphertext), sharedSecret: toBytes(sharedKey) }
+  } catch (err) {
+    if (err instanceof CryptoError) throw err
+    throw new CryptoError('bad ML-KEM public key')
+  }
+}
+
+function mlkemDecapsulate(priv: KeyObject, ct: Bytes): Bytes {
+  if (ct.length !== MLKEM768_CT_BYTES) throw new CryptoError('bad ML-KEM ciphertext')
+  try {
+    const shared = decapsulate(priv, ct)
+    if (shared.length !== MLKEM768_SS_BYTES) throw new CryptoError('bad ML-KEM shared secret')
+    return toBytes(shared)
+  } catch (err) {
+    if (err instanceof CryptoError) throw err
+    throw new CryptoError('bad ML-KEM ciphertext')
+  }
 }
 
 async function hkdf(ikm: Bytes, salt: Bytes, info: string, length: number): Promise<Bytes> {
@@ -195,8 +262,6 @@ export class Channel {
   }
 }
 
-// --- Pairing: one-time code from the QR, client registers its static key -------------------
-
 // --- Key-bound host ids (see hostkey.go in the relay) -----------------------------------
 
 /**
@@ -250,6 +315,8 @@ export async function keyId(pub: Bytes): Promise<string> {
   return b64u((await sha256(pub)).subarray(0, 12))
 }
 
+// --- Pairing: one-time code from the QR, client registers its static key + derives 256-bit PSK ---
+
 /** The pairing channel for one side: the client sends with the first half, the host with the second. */
 async function pairingChannel(role: 'client' | 'host', shared: Bytes, code: Bytes, ce: Bytes): Promise<Channel> {
   const k = await hkdf(shared, concat(code, ce), 'convoke/pair/v1', 64)
@@ -258,41 +325,86 @@ async function pairingChannel(role: 'client' | 'host', shared: Bytes, code: Byte
   return role === 'client' ? Channel.create(c2h, h2c) : Channel.create(h2c, c2h)
 }
 
+/**
+ * Derive a 32-byte long-term post-quantum pre-shared key from a pairing exchange.
+ * Binds both the X25519 DH secret and the out-of-band QR code (32 bytes for new pairings)
+ * plus both static public keys and the pairing ephemeral key.
+ */
+export async function derivePairingPsk(shared: Bytes, code: Bytes, ce: Bytes, clientPub: Bytes, hostPub: Bytes): Promise<Bytes> {
+  const salt = await sha256(concat(enc.encode('convoke/psk/v1'), hostPub, clientPub, ce))
+  return hkdf(concat(shared, code), salt, 'convoke/psk/v1', 32)
+}
+
 /** Client side of pairing. `hostPub` and `code` come from the QR. */
 export async function pairClientStart(
   client: KeyPair,
   hostPub: Bytes,
   code: Bytes,
   name: string
-): Promise<{ message: { t: 'pair'; ce: string; box: string }; finish: (reply: { box: string }) => Promise<{ hostName: string }> }> {
+): Promise<{ message: { t: 'pair'; ce: string; box: string }; finish: (reply: { box: string }) => Promise<{ hostName: string; psk?: Bytes }> }> {
   const ce = await generateKeyPair()
-  const channel = await pairingChannel('client', await dh(ce.privateKey, hostPub), code, ce.publicKey)
-  const box = await channel.seal({ cs: b64u(client.publicKey), name })
+  const shared = await dh(ce.privateKey, hostPub)
+  const channel = await pairingChannel('client', shared, code, ce.publicKey)
+  const box = await channel.seal({ cs: b64u(client.publicKey), name, psk: true })
   return {
     message: { t: 'pair', ce: b64u(ce.publicKey), box },
-    finish: async (reply) => channel.open<{ hostName: string }>(reply.box)
+    finish: async (reply) => {
+      const opened = await channel.open<{ hostName: string; psk?: boolean }>(reply.box)
+      const psk = opened.psk === true ? await derivePairingPsk(shared, code, ce.publicKey, client.publicKey, hostPub) : undefined
+      return { hostName: opened.hostName, ...(psk && { psk }) }
+    }
   }
 }
 
-/** Host side of pairing: returns the client's static key and name if the code matched. */
+/** Host side of pairing: returns the client's static key, name, and (when negotiated) pair PSK. */
 export async function pairHostAccept(
   host: KeyPair,
   code: Bytes,
   msg: { ce: string; box: string },
   hostName: string
-): Promise<{ clientPub: Bytes; name: string; reply: { t: 'pair-ok'; box: string } }> {
+): Promise<{ clientPub: Bytes; name: string; psk?: Bytes; reply: { t: 'pair-ok'; box: string } }> {
   const ce = unb64u(msg.ce)
-  const channel = await pairingChannel('host', await dh(host.privateKey, ce), code, ce)
-  const body = await channel.open<{ cs: string; name: string }>(msg.box) // throws on a wrong code
-  return { clientPub: unb64u(body.cs), name: String(body.name).slice(0, 80), reply: { t: 'pair-ok', box: await channel.seal({ hostName }) } }
+  const shared = await dh(host.privateKey, ce)
+  const channel = await pairingChannel('host', shared, code, ce)
+  const body = await channel.open<{ cs: string; name: string; psk?: boolean }>(msg.box) // throws on a wrong code
+  const clientPub = unb64u(body.cs)
+  if (clientPub.length !== 32) throw new CryptoError('bad client public key')
+  const psk = body.psk === true ? await derivePairingPsk(shared, code, ce, clientPub, host.publicKey) : undefined
+  return {
+    clientPub,
+    name: String(body.name).slice(0, 80),
+    ...(psk && { psk }),
+    reply: { t: 'pair-ok', box: await channel.seal({ hostName, ...(psk && { psk: true }) }) }
+  }
 }
 
-// --- Session handshake (every connection) -------------------------------------------------------
+// --- Session handshake (every connection): hybrid X25519 + ML-KEM-768 (+ optional PSK) ---
 
-/** Session keys: the transcript binds a protocol label, the host's static key, the client id and both ephemeral keys. */
-async function sessionKeys(es: Bytes, ee: Bytes, se: Bytes, cid: string, ce: Bytes, he: Bytes, hostPub: Bytes) {
-  const salt = await sha256(concat(enc.encode('convoke/session/v2'), hostPub, enc.encode(cid), ce, he))
-  const k = await hkdf(concat(es, ee, se), salt, 'convoke/session/v2', 64)
+/**
+ * Hybrid post-quantum session keys (v3): binds the protocol label, host static key, client
+ * id, X25519 ephemerals (`ce`, `he`), ML-KEM-768 encapsulation key (`pqe`) and ciphertext
+ * (`pqct`). When a pair-time 32-byte `psk` is present, it is mixed into the IKM under the
+ * `convoke/session/v3-psk` label for post-quantum mutual authentication as well.
+ */
+export async function sessionKeysV3(
+  es: Bytes,
+  ee: Bytes,
+  se: Bytes,
+  pqss: Bytes,
+  cid: string,
+  ce: Bytes,
+  he: Bytes,
+  hostPub: Bytes,
+  pqe: Bytes,
+  pqct: Bytes,
+  psk?: Bytes
+): Promise<{ c2h: Bytes; h2c: Bytes }> {
+  if (pqss.length !== MLKEM768_SS_BYTES) throw new CryptoError('bad ML-KEM shared secret')
+  if (psk !== undefined && psk.length !== 32) throw new CryptoError('bad psk')
+  const label = psk ? 'convoke/session/v3-psk' : 'convoke/session/v3'
+  const ikm = psk ? concat(es, ee, se, pqss, psk) : concat(es, ee, se, pqss)
+  const salt = await sha256(concat(enc.encode(label), hostPub, enc.encode(cid), ce, he, pqe, pqct))
+  const k = await hkdf(ikm, salt, label, 64)
   return { c2h: k.subarray(0, 32), h2c: k.subarray(32) }
 }
 
@@ -307,44 +419,66 @@ async function helloKey(es: Bytes, hostPub: Bytes, ce: Bytes): Promise<CryptoKey
 }
 
 /**
- * A client's hello: `cidBox` is the client id encrypted for the host (12-byte random
- * nonce, then AES-GCM), so the relay can't link connections to a device. The older
- * hello with a client id in the clear is no longer accepted.
+ * A client's v3 hello: `ce` is the ephemeral X25519 key, `pqe` is the ephemeral ML-KEM-768
+ * encapsulation key (1184 bytes), and `cidBox` is the client id encrypted for the host so
+ * the relay can't link connections to a device. Classical-only hellos without `pqe` are
+ * no longer accepted.
  */
 export interface ClientHello {
   t: 'hello'
   ce: string
   cidBox: string
+  pqe: string
+}
+
+export interface HelloReply {
+  t: 'hello-ok'
+  he: string
+  pqct: string
+  box: string
 }
 
 /** Client: send `message`, then pass the host's reply to `finish` to get the channel. */
 export async function sessionClientStart(
   client: KeyPair,
-  hostPub: Bytes
-): Promise<{ message: ClientHello; finish: (reply: { he: string; box: string }) => Promise<{ channel: Channel; welcome: unknown }> }> {
+  hostPub: Bytes,
+  psk?: Bytes
+): Promise<{ message: ClientHello; finish: (reply: { he: string; pqct?: string; box: string }) => Promise<{ channel: Channel; welcome: unknown }> }> {
+  if (psk !== undefined && psk.length !== 32) throw new CryptoError('bad psk')
   const ce = await generateKeyPair()
+  const cpq = mlkemGenerateKeyPair()
   const cid = await keyId(client.publicKey)
   const es = await dh(ce.privateKey, hostPub)
   const iv = randomBytes(12)
   const sealed = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, await helloKey(es, hostPub, ce.publicKey), enc.encode(cid)))
   return {
-    message: { t: 'hello', ce: b64u(ce.publicKey), cidBox: b64u(concat(iv, sealed)) },
+    message: { t: 'hello', ce: b64u(ce.publicKey), cidBox: b64u(concat(iv, sealed)), pqe: b64u(cpq.publicKey) },
     finish: async (reply) => {
+      // Strictly refuse downgrade: every v3 hello requires a valid ML-KEM-768 ciphertext.
+      if (typeof reply.pqct !== 'string') throw new CryptoError('missing ML-KEM ciphertext')
       const he = unb64u(reply.he)
+      const pqct = unb64u(reply.pqct)
+      const pqss = mlkemDecapsulate(cpq.privateKey, pqct)
       const ee = await dh(ce.privateKey, he)
       const se = await dh(client.privateKey, he)
-      const keys = await sessionKeys(es, ee, se, cid, ce.publicKey, he, hostPub)
+      const keys = await sessionKeysV3(es, ee, se, pqss, cid, ce.publicKey, he, hostPub, cpq.publicKey, pqct, psk)
       const channel = await Channel.create(keys.c2h, keys.h2c)
-      // The welcome only decrypts if the host holds its static key: host authenticated.
+      // The welcome only decrypts if the host holds its static key (and pair PSK, if set).
       const welcome = await channel.open(reply.box)
       return { channel, welcome }
     }
   }
 }
 
-/** Host: the client id a hello names (decrypting it), or throws. */
+/**
+ * Host: validate the hello's ML-KEM-768 key and decrypt the client id it names, or throw.
+ * Validating `pqe` before looking up the client avoids leaking whether a client id exists.
+ */
 export async function helloClientId(host: KeyPair, hello: ClientHello): Promise<string> {
-  if (typeof hello.cidBox !== 'string' || typeof hello.ce !== 'string') throw new CryptoError('hello without a client id')
+  if (typeof hello.cidBox !== 'string' || typeof hello.ce !== 'string' || typeof hello.pqe !== 'string') {
+    throw new CryptoError('hello missing required v3 fields')
+  }
+  mlkemImportPublicKey(unb64u(hello.pqe))
   const box = unb64u(hello.cidBox)
   if (box.length < 12 + 16) throw new CryptoError('hello does not open')
   const ce = unb64u(hello.ce)
@@ -357,25 +491,29 @@ export async function helloClientId(host: KeyPair, hello: ClientHello): Promise<
 }
 
 /**
- * Host: answer a hello from a known client (`clientPub`, looked up by helloClientId).
- * The client is authenticated by its first record decrypting (only the holder of
- * its static key can derive `se`).
+ * Host: answer a v3 hello from a known client (`clientPub`, looked up by helloClientId).
+ * The client is authenticated by its first record decrypting (only the holder of its static
+ * key, and pair PSK if stored, can derive the channel keys).
  */
 export async function sessionHostAccept(
   host: KeyPair,
   clientPub: Bytes,
   hello: ClientHello,
-  welcome: unknown
-): Promise<{ channel: Channel; reply: { t: 'hello-ok'; he: string; box: string } }> {
+  welcome: unknown,
+  psk?: Bytes
+): Promise<{ channel: Channel; reply: HelloReply }> {
+  if (typeof hello.pqe !== 'string') throw new CryptoError('missing ML-KEM public key')
   const ce = unb64u(hello.ce)
+  const pqe = unb64u(hello.pqe)
   const cid = await keyId(clientPub)
   const he = await generateKeyPair()
+  const { ciphertext: pqct, sharedSecret: pqss } = mlkemEncapsulate(pqe)
   const es = await dh(host.privateKey, ce)
   const ee = await dh(he.privateKey, ce)
   const se = await dh(he.privateKey, clientPub)
-  const keys = await sessionKeys(es, ee, se, cid, ce, he.publicKey, host.publicKey)
+  const keys = await sessionKeysV3(es, ee, se, pqss, cid, ce, he.publicKey, host.publicKey, pqe, pqct, psk)
   const channel = await Channel.create(keys.h2c, keys.c2h)
-  return { channel, reply: { t: 'hello-ok', he: b64u(he.publicKey), box: await channel.seal(welcome) } }
+  return { channel, reply: { t: 'hello-ok', he: b64u(he.publicKey), pqct: b64u(pqct), box: await channel.seal(welcome) } }
 }
 
 /**

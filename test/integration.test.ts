@@ -74,6 +74,8 @@ test('pair, then talk end to end through the relay', async () => {
   assert.equal(identity.hostName, 'Test Mac')
   assert.equal(clients.length, 1)
   assert.equal(clients[0].name, 'Test iPhone')
+  assert.ok(identity.psk && unb64u(identity.psk).length === 32, 'pair PSK negotiated')
+  assert.equal(clients[0].psk, identity.psk)
 
   const got: HostMessage[] = []
   let status = ''

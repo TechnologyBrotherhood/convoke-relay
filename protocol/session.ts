@@ -17,6 +17,7 @@ import {
   hostIdMatchesKey,
   isKeyBoundHostId,
   keyId,
+  mlkemEncapsulate,
   pairClientStart,
   pairHostAccept,
   randomBytes,
@@ -32,6 +33,8 @@ export interface PairedClient {
   pub: string // b64u
   name: string
   pairedAt: number
+  /** 32-byte post-quantum pre-shared key derived at pairing time (b64u; absent for older pairings). */
+  psk?: string
   /** Paired with a code that needs approval: no sessions until someone approves it. */
   pending?: boolean
   /** What the device may do (absent = full control). Enforced by the host app. */
@@ -123,9 +126,9 @@ export class RelayHost {
     return [...this.conns].filter(([, s]) => s.channel && s.client && s.verified).map(([conn, s]) => ({ conn, client: s.client! }))
   }
 
-  /** A fresh one-time pairing code (valid for `ttlMs`) and the link/QR payload for it. */
+  /** A fresh one-time pairing code (32 bytes / 256 bits, valid for `ttlMs`) and the link/QR payload for it. */
   newPairing(ttlMs = 5 * 60_000, opts: { approval?: boolean } = {}): PairingInfo {
-    const code = globalThis.crypto.getRandomValues(new Uint8Array(16))
+    const code = globalThis.crypto.getRandomValues(new Uint8Array(32))
     this.codes = this.codes.filter((c) => c.expires > Date.now())
     this.codes.push({ code, expires: Date.now() + ttlMs, approval: opts.approval })
     return { relay: this.opts.relay, host: this.opts.hostId, hostPub: b64u(this.opts.key.publicKey), code: b64u(code), name: this.opts.hostName }
@@ -292,7 +295,7 @@ export class RelayHost {
       // only the first to get here pairs. Cancelled or expired meanwhile counts as gone.
       if (!this.codes.includes(pending) || pending.expires <= Date.now()) break
       this.codes = this.codes.filter((c) => c !== pending)
-      this.opts.onPaired({ cid, pub: b64u(r.clientPub), name: r.name || 'Device', pairedAt: Date.now(), ...(pending.approval && { pending: true }) })
+      this.opts.onPaired({ cid, pub: b64u(r.clientPub), name: r.name || 'Device', pairedAt: Date.now(), ...(r.psk && { psk: b64u(r.psk) }), ...(pending.approval && { pending: true }) })
       this.raw(conn, r.reply)
       return
     }
@@ -301,9 +304,10 @@ export class RelayHost {
 
   /**
    * Answer a hello. Nothing about the device is revealed until it proves its key with a
-   * record: an unknown device gets a decoy reply shaped like a real one (its welcome just
-   * won't open), and a pending or revoked one is told so only after proving its key. So a
-   * hello can't be used to learn which device ids exist.
+   * record: an unknown device gets a decoy reply shaped like a real one (same fields, real
+   * ML-KEM ciphertext, same box size — its welcome just won't open), and a pending or
+   * revoked one is told so only after proving its key. So a hello can't be used to learn
+   * which device ids exist.
    */
   private async onHello(conn: number, st: ConnState, hello: ClientHello): Promise<void> {
     st.hello = true
@@ -314,12 +318,14 @@ export class RelayHost {
     if (!client) {
       const decoy = await Channel.create(randomBytes(32), randomBytes(32))
       const he = await generateKeyPair()
+      const { ciphertext: pqct } = mlkemEncapsulate(unb64u(hello.pqe))
       if (!this.current(conn, st)) return
       st.decoy = true
-      this.raw(conn, { t: 'hello-ok', he: b64u(he.publicKey), box: await decoy.seal(welcome) })
+      this.raw(conn, { t: 'hello-ok', he: b64u(he.publicKey), pqct: b64u(pqct), box: await decoy.seal(welcome) })
       return // the handshake timeout drops it
     }
-    const { channel, reply } = await sessionHostAccept(this.opts.key, unb64u(client.pub), hello, welcome)
+    const psk = client.psk ? unb64u(client.psk) : undefined
+    const { channel, reply } = await sessionHostAccept(this.opts.key, unb64u(client.pub), hello, welcome, psk)
     // The connection ended while the handshake was being computed.
     if (!this.current(conn, st)) return
     st.channel = channel
@@ -329,7 +335,7 @@ export class RelayHost {
 }
 
 // ---------------------------------------------------------------------------------------
-// Client (phone / browser)
+// Client (phone / Mac)
 
 export interface ClientIdentity {
   key: KeyPair
@@ -337,6 +343,8 @@ export interface ClientIdentity {
   host: string
   hostPub: string
   hostName: string
+  /** 32-byte post-quantum pre-shared key derived at pairing time (b64u; absent for older pairings). */
+  psk?: string
 }
 
 export interface ClientOptions {
@@ -352,7 +360,7 @@ export async function pairWithHost(key: KeyPair, info: PairingInfo, deviceName: 
   if (!(await hostIdMatchesKey(info.host, unb64u(info.hostPub)))) throw new Error("This pairing link doesn't match its Mac's key")
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl(info.relay, `/v1/client?host=${encodeURIComponent(info.host)}`))
-    let finish: ((reply: { box: string }) => Promise<{ hostName: string }>) | null = null
+    let finish: ((reply: { box: string }) => Promise<{ hostName: string; psk?: Bytes }>) | null = null
     ws.onopen = async () => {
       const start = await pairClientStart(key, unb64u(info.hostPub), unb64u(info.code), deviceName)
       finish = start.finish
@@ -362,9 +370,9 @@ export async function pairWithHost(key: KeyPair, info: PairingInfo, deviceName: 
       const m = JSON.parse(String(ev.data))
       if (m.t === 'pair-ok' && finish) {
         try {
-          const { hostName } = await finish(m)
+          const { hostName, psk } = await finish(m)
           ws.close()
-          resolve({ key, relay: info.relay, host: info.host, hostPub: info.hostPub, hostName: hostName || info.name })
+          resolve({ key, relay: info.relay, host: info.host, hostPub: info.hostPub, hostName: hostName || info.name, ...(psk && { psk: b64u(psk) }) })
         } catch {
           reject(new Error('The Mac answered with the wrong key'))
         }
@@ -427,7 +435,7 @@ export class RelayClient {
     this.channel = null
     // This connection's channel: records arriving on an older socket never reach a newer one.
     let channel: Channel | null = null
-    let finish: ((r: { he: string; box: string }) => Promise<{ channel: Channel; welcome: unknown }>) | null = null
+    let finish: ((r: { he: string; pqct?: string; box: string }) => Promise<{ channel: Channel; welcome: unknown }>) | null = null
     // Plaintext, so anyone in between (the relay) can send it: it's reported, never acted
     // on beyond retrying slowly. Only the user forgets a Mac.
     let unpaired = false
@@ -437,7 +445,8 @@ export class RelayClient {
       if (!channel) ws.close()
     }, CLIENT_HANDSHAKE_TIMEOUT_MS)
     ws.onopen = async () => {
-      const start = await sessionClientStart(id.key, unb64u(id.hostPub))
+      const psk = id.psk ? unb64u(id.psk) : undefined
+      const start = await sessionClientStart(id.key, unb64u(id.hostPub), psk)
       finish = start.finish
       ws.send(JSON.stringify(start.message))
     }
@@ -447,7 +456,7 @@ export class RelayClient {
     ws.onmessage = (ev) => (frames = frames.then(() => onFrame(ev)).catch(() => {}))
     const onFrame = async (ev: { data: unknown }): Promise<void> => {
       if (this.ws !== ws) return
-      let m: { t?: string; code?: string; r?: unknown; he?: string; box?: string }
+      let m: { t?: string; code?: string; r?: unknown; he?: string; pqct?: string; box?: string }
       try {
         m = JSON.parse(String(ev.data))
       } catch {
@@ -458,7 +467,7 @@ export class RelayClient {
         const complete = finish
         finish = null
         try {
-          channel = (await complete(m as { he: string; box: string })).channel
+          channel = (await complete(m as { he: string; pqct?: string; box: string })).channel
           this.channel = channel
           this.retry = 0
           this.opts.onStatus('online')

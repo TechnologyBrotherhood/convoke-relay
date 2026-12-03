@@ -481,7 +481,7 @@ export function parsePairingLink(link: string): PairingInfo | null {
       safeRelay(p.relay) &&
       /^[A-Za-z0-9_-]{16,64}$/.test(p.host) &&
       b64uLength(p.hostPub) === 32 &&
-      b64uLength(p.code) === 16
+      (b64uLength(p.code) === 16 || b64uLength(p.code) === 32)
     return ok ? { relay: p.relay, host: p.host, hostPub: p.hostPub, code: p.code, name: p.name.slice(0, 80) } : null
   } catch {
     return null

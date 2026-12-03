@@ -8,6 +8,8 @@ import {
   generateKeyPair,
   importKeyPair,
   keyId,
+  MLKEM768_CT_BYTES,
+  MLKEM768_PUB_BYTES,
   pairClientStart,
   pairHostAccept,
   randomBytes,
@@ -22,34 +24,65 @@ import {
 } from '../protocol/crypto.ts'
 import { pairingLink, parsePairingLink } from '../protocol/messages.ts'
 
-test('pairing: the right code registers the client key both ways', async () => {
+test('pairing: the right 32-byte code registers the client key and derives the same 256-bit PSK both ways', async () => {
   const host = await generateKeyPair()
   const client = await generateKeyPair()
-  const code = randomBytes(16)
+  const code = randomBytes(32)
   const start = await pairClientStart(client, host.publicKey, code, 'iPhone')
   const accepted = await pairHostAccept(host, code, start.message, 'Mac')
   assert.deepEqual(accepted.clientPub, client.publicKey)
   assert.equal(accepted.name, 'iPhone')
-  assert.deepEqual(await start.finish(accepted.reply), { hostName: 'Mac' })
+  assert.equal(accepted.psk?.length, 32)
+  const done = await start.finish(accepted.reply)
+  assert.equal(done.hostName, 'Mac')
+  assert.deepEqual(done.psk, accepted.psk)
 })
 
 test('pairing: a wrong code is rejected', async () => {
   const host = await generateKeyPair()
   const client = await generateKeyPair()
-  const start = await pairClientStart(client, host.publicKey, randomBytes(16), 'x')
-  await assert.rejects(pairHostAccept(host, randomBytes(16), start.message, 'Mac'), CryptoError)
+  const start = await pairClientStart(client, host.publicKey, randomBytes(32), 'x')
+  await assert.rejects(pairHostAccept(host, randomBytes(32), start.message, 'Mac'), CryptoError)
 })
 
-test('session: both sides derive the same channel; records flow both ways', async () => {
+test('session: both sides derive the same hybrid PQ channel (with and without pair PSK); records flow both ways', async () => {
+  const host = await generateKeyPair()
+  const client = await generateKeyPair()
+  for (const psk of [undefined, randomBytes(32)]) {
+    const c = await sessionClientStart(client, host.publicKey, psk)
+    assert.equal(unb64u(c.message.pqe).length, MLKEM768_PUB_BYTES)
+    assert.equal(await helloClientId(host, c.message), await keyId(client.publicKey), 'the host recovers the id; the relay never sees it')
+    const h = await sessionHostAccept(host, client.publicKey, c.message, { hello: 'from host' }, psk)
+    assert.equal(unb64u(h.reply.pqct).length, MLKEM768_CT_BYTES)
+    const { channel: cc, welcome } = await c.finish(h.reply)
+    assert.deepEqual(welcome, { hello: 'from host' })
+    assert.deepEqual(await h.channel.open(await cc.seal({ t: 'ping' })), { t: 'ping' })
+    assert.deepEqual(await cc.open(await h.channel.seal({ t: 'pong' })), { t: 'pong' })
+  }
+})
+
+test('session: hybrid PQ refuses downgrade, tampered ML-KEM ciphertext, malformed ML-KEM keys, and PSK mismatch', async () => {
   const host = await generateKeyPair()
   const client = await generateKeyPair()
   const c = await sessionClientStart(client, host.publicKey)
-  assert.equal(await helloClientId(host, c.message), await keyId(client.publicKey), 'the host recovers the id; the relay never sees it')
-  const h = await sessionHostAccept(host, client.publicKey, c.message, { hello: 'from host' })
-  const { channel: cc, welcome } = await c.finish(h.reply)
-  assert.deepEqual(welcome, { hello: 'from host' })
-  assert.deepEqual(await h.channel.open(await cc.seal({ t: 'ping' })), { t: 'ping' })
-  assert.deepEqual(await cc.open(await h.channel.seal({ t: 'pong' })), { t: 'pong' })
+  const h = await sessionHostAccept(host, client.publicKey, c.message, { ok: true })
+  // Stripped pqct (classical downgrade attempt) is refused.
+  await assert.rejects(c.finish({ he: h.reply.he, box: h.reply.box }), CryptoError)
+  // Tampered ML-KEM ciphertext changes the shared secret and fails welcome auth.
+  const badCt = unb64u(h.reply.pqct)
+  badCt[0] ^= 1
+  await assert.rejects(c.finish({ ...h.reply, pqct: b64u(badCt) }), CryptoError)
+  // Short or out-of-range ML-KEM public keys are refused before looking up the client.
+  await assert.rejects(helloClientId(host, { ...c.message, pqe: b64u(new Uint8Array(100)) }), CryptoError)
+  await assert.rejects(helloClientId(host, { ...c.message, pqe: b64u(new Uint8Array(MLKEM768_PUB_BYTES).fill(0xff)) }), CryptoError)
+  // Classical v2 hello without pqe is refused.
+  await assert.rejects(helloClientId(host, { t: 'hello', ce: c.message.ce, cidBox: c.message.cidBox } as unknown as typeof c.message), CryptoError)
+  // Pair PSK mismatch is refused.
+  const cPsk = await sessionClientStart(client, host.publicKey, randomBytes(32))
+  const hWrongPsk = await sessionHostAccept(host, client.publicKey, cPsk.message, { ok: true }, randomBytes(32))
+  await assert.rejects(cPsk.finish(hWrongPsk.reply), CryptoError)
+  const hNoPsk = await sessionHostAccept(host, client.publicKey, cPsk.message, { ok: true })
+  await assert.rejects(cPsk.finish(hNoPsk.reply), CryptoError)
 })
 
 test('session: an impostor client (wrong static key) cannot talk to the host', async () => {
@@ -153,6 +186,8 @@ test('pairing links: only a safe relay, well-formed ids, keys and codes', () => 
   assert.equal(bad({ host: 'short' }), null)
   assert.equal(bad({ hostPub: b64u(new Uint8Array(31)) }), null)
   assert.equal(bad({ code: b64u(new Uint8Array(8)) }), null)
+  assert.ok(bad({ code: b64u(new Uint8Array(32)) }), '32-byte PQ pairing code is accepted')
+  assert.equal(bad({ code: b64u(new Uint8Array(24)) }), null)
   assert.equal(bad({ name: 7 }), null)
 })
 
@@ -181,10 +216,10 @@ test('low-order public keys are refused before they feed a key (CONVOKE-46)', as
   const client = await generateKeyPair()
   for (const bad of LOW_ORDER) {
     await assert.rejects(sessionClientStart(client, bad), CryptoError, 'as the host key in a pairing link')
-    await assert.rejects(pairClientStart(client, bad, randomBytes(16), 'p'), CryptoError)
-    await assert.rejects(helloClientId(host, { t: 'hello', ce: b64u(bad), cidBox: b64u(randomBytes(40)) }), CryptoError, 'as a hello ephemeral key')
-    const start = await sessionClientStart(client, host.publicKey)
-    await assert.rejects(start.finish({ he: b64u(bad), box: 'AAAA' }), CryptoError, "as the host's ephemeral key")
+    await assert.rejects(pairClientStart(client, bad, randomBytes(32), 'p'), CryptoError)
+    const goodHello = await sessionClientStart(client, host.publicKey)
+    await assert.rejects(helloClientId(host, { t: 'hello', ce: b64u(bad), cidBox: b64u(randomBytes(40)), pqe: goodHello.message.pqe }), CryptoError, 'as a hello ephemeral key')
+    await assert.rejects(goodHello.finish({ he: b64u(bad), pqct: b64u(randomBytes(MLKEM768_CT_BYTES)), box: 'AAAA' }), CryptoError, "as the host's ephemeral key")
   }
 })
 
