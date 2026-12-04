@@ -446,6 +446,8 @@ export type ClientMessage =
       | { op: 'settle'; tab: number; on: boolean }
       /** Snooze a tab until then (ms since the epoch); 0 wakes it now. */
       | { op: 'snooze'; tab: number; until: number }
+      /** Mark a tab unread: it gets its mark back until it's looked at again. */
+      | { op: 'mark-unread'; tab: number }
       /**
        * Put the agent in a pane in this permission mode (Claude Code: "default", "acceptEdits",
        * "plan", "auto", "bypassPermissions"). An error if that session doesn't offer it.

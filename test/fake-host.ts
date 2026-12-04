@@ -292,6 +292,13 @@ async function main(): Promise<void> {
             if (msg.op === 'settle' && msg.on) for (const p of tab.panes) if (p.attention && p.attention.kind !== 'approval') delete p.attention
             result = {}
           } else result = { error: 'no such tab' }
+        } else if (msg.op === 'mark-unread') {
+          const tab = st.streams.flatMap((x) => x.tabs).find((t) => t.id === msg.tab)
+          const pane = tab?.panes.find((p) => p.id === tab.focused) ?? tab?.panes[0]
+          if (pane) {
+            pane.attention ??= { kind: 'done', text: 'Marked unread' }
+            result = {}
+          } else result = { error: 'no such tab' }
         } else if (msg.op === 'mode') {
           // As a Claude session started without bypass would: it isn't one of the modes.
           if (msg.mode === 'bypassPermissions') result = { error: "Bypass permissions isn't available in this session." }
