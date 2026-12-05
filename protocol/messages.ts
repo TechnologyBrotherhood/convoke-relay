@@ -167,6 +167,12 @@ export type HostMessage =
        * that renders a real terminal (another Mac).
        */
       features?: string[]
+      /**
+       * Where this host takes direct connections (`ws://addr:port`: its local network
+       * addresses, Tailscale's): a paired device may move its session there, with the same
+       * handshake as through the relay. Sent only inside the encrypted session.
+       */
+      direct?: string[]
       /** The prompt `broadcast` sends to every agent, if one is set on this Mac. */
       broadcast?: string
     }

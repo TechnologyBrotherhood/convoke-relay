@@ -91,7 +91,14 @@ interface ConnState {
   /** Answered with a decoy (an unknown device): nothing it sends can open. */
   decoy?: boolean
   timer?: ReturnType<typeof setTimeout>
+  /** A direct connection (the local network, Tailscale), not through the relay: its own socket. */
+  local?: { send: (text: string) => void; close: () => void }
 }
+
+/** Local (direct) connections are numbered from here, apart from the relay's. */
+const LOCAL_CONN_BASE = 2 ** 30
+/** The most direct connections at once (each paired device needs one; unknown ones get a decoy). */
+const MAX_LOCAL_CONNS = 16
 
 /** The host side: one socket to the relay, many client connections multiplexed over it. */
 export class RelayHost {
@@ -101,9 +108,41 @@ export class RelayHost {
   private stopped = false
   private retry = 0
   private opts: HostOptions
+  private nextLocal = LOCAL_CONN_BASE
 
   constructor(opts: HostOptions) {
     this.opts = opts
+  }
+
+  /**
+   * A direct connection from a device (the local network, Tailscale): the same handshake and
+   * records as through the relay, on a socket of its own. `send` writes a frame to it, `close`
+   * drops it. Returns where its frames go, and what to call when it closes; null when there
+   * are too many already (close it). Pairing isn't offered here: only devices already paired.
+   */
+  openLocal(send: (text: string) => void, close: () => void): { data: (text: string) => void; closed: () => void } | null {
+    if ([...this.conns.values()].filter((s) => s.local).length >= MAX_LOCAL_CONNS) return null
+    const conn = this.nextLocal++
+    const st: ConnState = { local: { send, close } }
+    st.timer = setTimeout(() => {
+      if (this.conns.get(conn) === st && !st.verified) this.kick(conn, 'timeout')
+    }, HANDSHAKE_TIMEOUT_MS)
+    this.conns.set(conn, st)
+    // One frame at a time, in order (handling awaits crypto), as for the relay's.
+    let frames: Promise<void> = Promise.resolve()
+    return {
+      data: (text) => {
+        frames = frames.then(() => this.onClientData(conn, text)).catch(() => {})
+      },
+      closed: () => {
+        if (this.conns.get(conn) === st) this.end(conn)
+      }
+    }
+  }
+
+  /** Whether a session is direct (not through the relay). */
+  isDirect(conn: number): boolean {
+    return !!this.conns.get(conn)?.local
   }
 
   start(): void {
@@ -154,12 +193,16 @@ export class RelayHost {
   }
 
   private raw(conn: number, data: unknown): void {
+    const local = this.conns.get(conn)?.local
+    if (local) return local.send(JSON.stringify(data))
     this.ws?.send(JSON.stringify({ t: 'msg', conn, data: JSON.stringify(data) }))
   }
 
   private kick(conn: number, code?: string): void {
     if (code) this.raw(conn, { t: 'error', code })
-    this.ws?.send(JSON.stringify({ t: 'kick', conn }))
+    const local = this.conns.get(conn)?.local
+    if (local) local.close()
+    else this.ws?.send(JSON.stringify({ t: 'kick', conn }))
     this.end(conn)
   }
 
@@ -187,7 +230,8 @@ export class RelayHost {
     ws.onmessage = (ev) => (frames = frames.then(() => this.onFrame(String(ev.data))).catch(() => {}))
     ws.onclose = (ev) => {
       if (this.ws !== ws) return
-      for (const conn of [...this.conns.keys()]) this.end(conn)
+      // The relay's connections end with it; direct ones don't need it.
+      for (const [conn, st] of [...this.conns]) if (!st.local) this.end(conn)
       this.ws = null
       this.opts.onStatus('offline', ev.code === 4403 ? 'host id claimed by another key' : ev.reason || `closed (${ev.code})`)
       if (this.stopped || ev.code === 4403) return
@@ -239,7 +283,7 @@ export class RelayHost {
     }
     try {
       // One pairing attempt per connection, and never on one that has started a session.
-      if (m.t === 'pair' && !st.hello && !st.pairing) return await this.onPair(conn, st, m as unknown as { ce: string; box: string })
+      if (m.t === 'pair' && !st.hello && !st.pairing && !st.local) return await this.onPair(conn, st, m as unknown as { ce: string; box: string })
       if (m.t === 'hello' && !st.hello && !st.pairing) return await this.onHello(conn, st, m as unknown as ClientHello)
       if (m.t === 'rec' && st.channel && st.client && typeof m.r === 'string') {
         const client = st.client
@@ -254,7 +298,7 @@ export class RelayHost {
           st.verified = true
           if (st.timer) clearTimeout(st.timer)
           // The relay keeps verified connections when the host's slots are full.
-          this.ws?.send(JSON.stringify({ t: 'verified', conn }))
+          if (!st.local) this.ws?.send(JSON.stringify({ t: 'verified', conn }))
           this.opts.onVerified?.(conn, client)
           this.opts.onSession(conn, client)
         }
@@ -351,7 +395,14 @@ export interface ClientOptions {
   identity: ClientIdentity
   onMessage: (msg: HostMessage) => void
   onStatus: (s: 'connecting' | 'online' | 'offline' | 'host-offline' | 'unpaired', detail?: string) => void
+  /** How the session goes now: through the relay, or directly to one of the host's addresses. */
+  onTransport?: (via: 'relay' | 'direct', url?: string) => void
 }
+
+/** A direct address that failed isn't tried again for this long. */
+const DIRECT_RETRY_MS = 60_000
+/** A direct handshake must finish this soon (a LAN answers in milliseconds). */
+const DIRECT_HANDSHAKE_MS = 4_000
 
 /** Pair once with a scanned/linked code; returns what the client should store. */
 export async function pairWithHost(key: KeyPair, info: PairingInfo, deviceName: string): Promise<ClientIdentity> {
@@ -401,6 +452,11 @@ export class RelayClient {
   private stopped = false
   private retry = 0
   private opts: ClientOptions
+  /** The direct address the session is on now, if it is. */
+  private directUrl: string | null = null
+  /** Direct addresses that failed, and when. */
+  private directFailed = new Map<string, number>()
+  private trying = false
 
   constructor(opts: ClientOptions) {
     this.opts = opts
@@ -408,12 +464,37 @@ export class RelayClient {
 
   start(): void {
     this.stopped = false
-    this.connect()
+    void this.connect()
   }
 
   stop(): void {
     this.stopped = true
     this.ws?.close()
+  }
+
+  /** Whether the session is direct now (and to where). */
+  get direct(): string | null {
+    return this.directUrl
+  }
+
+  /**
+   * The host's direct addresses (`ws://host:port`, from its state: only a paired device hears
+   * them): while on the relay, try them in turn, and move the session to the first that
+   * answers the handshake. The relay connection then closes. One that fails is left for a minute.
+   */
+  setDirect(urls: string[]): void {
+    if (this.stopped || this.directUrl || this.trying || !this.channel) return
+    const now = Date.now()
+    const todo = urls.filter((u) => /^wss?:\/\/[^/]+$/.test(u) && now - (this.directFailed.get(u) ?? 0) >= DIRECT_RETRY_MS)
+    if (!todo.length) return
+    this.trying = true
+    void (async () => {
+      try {
+        for (const url of todo) if (await this.connect(url)) return
+      } finally {
+        this.trying = false
+      }
+    })()
   }
 
   /** Send a message; resolves false if it couldn't leave this device (not connected). */
@@ -426,13 +507,23 @@ export class RelayClient {
     return true
   }
 
-  private connect(): void {
-    if (this.stopped) return
+  /**
+   * Connect through the relay; or, with `direct`, try that address alongside the relay
+   * session and resolve whether it took over (a direct attempt that fails changes nothing).
+   */
+  private connect(direct?: string): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(false)
     const id = this.opts.identity
-    this.opts.onStatus('connecting')
-    const ws = new WebSocket(wsUrl(id.relay, `/v1/client?host=${encodeURIComponent(id.host)}`))
-    this.ws = ws
-    this.channel = null
+    const trial = direct !== undefined
+    if (!trial) this.opts.onStatus('connecting')
+    const ws = new WebSocket(wsUrl(direct ?? id.relay, `/v1/client?host=${encodeURIComponent(id.host)}`))
+    let settle: (ok: boolean) => void = () => {}
+    const settled = new Promise<boolean>((resolve) => (settle = resolve))
+    if (!trial) {
+      this.ws = ws
+      this.channel = null
+      settle(true)
+    }
     // This connection's channel: records arriving on an older socket never reach a newer one.
     let channel: Channel | null = null
     let finish: ((r: { he: string; pqct?: string; box: string }) => Promise<{ channel: Channel; welcome: unknown }>) | null = null
@@ -441,9 +532,12 @@ export class RelayClient {
     let unpaired = false
     let pendingApproval = false
     // A handshake that doesn't finish in time (a lost or withheld reply) starts over.
-    const deadline = setTimeout(() => {
-      if (!channel) ws.close()
-    }, CLIENT_HANDSHAKE_TIMEOUT_MS)
+    const deadline = setTimeout(
+      () => {
+        if (!channel) ws.close()
+      },
+      trial ? DIRECT_HANDSHAKE_MS : CLIENT_HANDSHAKE_TIMEOUT_MS
+    )
     ws.onopen = async () => {
       const psk = id.psk ? unb64u(id.psk) : undefined
       const start = await sessionClientStart(id.key, unb64u(id.hostPub), psk)
@@ -455,7 +549,8 @@ export class RelayClient {
     let frames: Promise<void> = Promise.resolve()
     ws.onmessage = (ev) => (frames = frames.then(() => onFrame(ev)).catch(() => {}))
     const onFrame = async (ev: { data: unknown }): Promise<void> => {
-      if (this.ws !== ws) return
+      // (A direct attempt isn't this.ws until its handshake finishes.)
+      if (this.ws !== ws && !(trial && !channel)) return
       let m: { t?: string; code?: string; r?: unknown; he?: string; pqct?: string; box?: string }
       try {
         m = JSON.parse(String(ev.data))
@@ -468,6 +563,17 @@ export class RelayClient {
         finish = null
         try {
           channel = (await complete(m as { he: string; pqct?: string; box: string })).channel
+          if (trial) {
+            // Direct works: the session moves here, and the relay connection goes.
+            if (this.stopped || this.directUrl) return ws.close()
+            const old = this.ws
+            this.ws = ws
+            this.directUrl = direct!
+            clearTimeout(deadline)
+            old?.close()
+            settle(true)
+            this.opts.onTransport?.('direct', direct)
+          }
           this.channel = channel
           this.retry = 0
           this.opts.onStatus('online')
@@ -494,14 +600,30 @@ export class RelayClient {
     }
     ws.onclose = (ev) => {
       clearTimeout(deadline)
-      if (this.ws !== ws) return
+      if (this.ws !== ws) {
+        // A direct attempt that didn't take over: leave that address for a while.
+        if (trial && !channel) {
+          this.directFailed.set(direct!, Date.now())
+          settle(false)
+        }
+        return
+      }
       this.channel = null
+      // The direct session ended (left the network, say): back through the relay, which
+      // offers the addresses again (this one only after a while).
+      if (this.directUrl) {
+        this.directFailed.set(this.directUrl, Date.now())
+        this.directUrl = null
+        this.opts.onTransport?.('relay')
+      }
       if (unpaired) this.opts.onStatus('unpaired', "This device was removed on the Mac (or something else is answering for it)")
       else if (pendingApproval) this.opts.onStatus('offline', 'Waiting for approval on your Mac')
       else this.opts.onStatus(ev.code === 4404 ? 'host-offline' : 'offline', ev.reason)
       if (this.stopped) return
       const delay = unpaired ? UNPAIRED_RETRY_MS : pendingApproval ? PENDING_RETRY_MS : Math.min(15_000, 1000 * 2 ** this.retry++) * (0.75 + Math.random() / 2)
-      setTimeout(() => this.connect(), delay)
+      setTimeout(() => void this.connect(), delay)
     }
+    ws.onerror = () => {}
+    return settled
   }
 }

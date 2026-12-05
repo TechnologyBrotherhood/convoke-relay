@@ -189,3 +189,64 @@ test("a pairing link with someone else's key and the Mac's id is refused before 
   assert.equal(clients.length, 0)
   host.stop()
 })
+
+test('direct: a paired client moves its session to the host directly, and back to the relay when that ends', async () => {
+  const { startDirectServer } = await import('../protocol/direct-server.ts')
+  const { host, received } = await startHost({ keyBound: true })
+  const direct = await startDirectServer(() => host, 0, '127.0.0.1')
+  const url = `ws://127.0.0.1:${direct.port}`
+  const identity = await pairWithHost(await generateKeyPair(), host.newPairing(), 'Other Mac')
+  const got: HostMessage[] = []
+  const via: string[] = []
+  let status = ''
+  const client = new RelayClient({ identity, onMessage: (m) => got.push(m), onStatus: (s) => (status = s), onTransport: (t) => via.push(t) })
+  client.start()
+  await until(() => status === 'online')
+  await until(() => host.sessions().length === 1)
+  assert.equal(host.isDirect(host.sessions()[0].conn), false, 'first through the relay')
+
+  // Told where the host is (its state does this): the session moves there; the relay one goes.
+  client.setDirect(['ws://127.0.0.1:1', url])
+  await until(() => client.direct === url)
+  await until(() => host.sessions().length === 1 && host.isDirect(host.sessions()[0].conn))
+  assert.deepEqual(via, ['direct'])
+  await client.send({ t: 'text', pane: 7, text: 'over the LAN', submit: true })
+  await until(() => received.some((r) => r.msg.t === 'text' && r.msg.text === 'over the LAN'))
+  await host.send(host.sessions()[0].conn, { t: 'pong' })
+  await until(() => got.some((m) => m.t === 'pong'))
+
+  // The direct link goes (the Mac left the network): back through the relay, by itself.
+  direct.close()
+  await until(() => via.includes('relay'), 8000)
+  await until(() => status === 'online' && host.sessions().length === 1 && !host.isDirect(host.sessions()[0].conn), 20000)
+  assert.equal(client.direct, null)
+  client.stop()
+  host.stop()
+})
+
+test('direct: an unknown device gets nothing it can use, and pairing is not offered there', async () => {
+  const { startDirectServer } = await import('../protocol/direct-server.ts')
+  const { host, clients } = await startHost({ keyBound: true })
+  const direct = await startDirectServer(() => host, 0, '127.0.0.1')
+  const stranger = await generateKeyPair()
+  const hostPub = unb64u(host.newPairing().hostPub)
+  // A hello from a key the host doesn't know: a decoy answer, then dropped.
+  const ws = new WebSocket(`ws://127.0.0.1:${direct.port}/v1/client?host=x`)
+  const frames: string[] = []
+  ws.onmessage = (ev) => frames.push(String(ev.data))
+  await new Promise<void>((r) => (ws.onopen = () => r()))
+  const start = await sessionClientStart(stranger, hostPub)
+  ws.send(JSON.stringify(start.message))
+  await until(() => frames.length > 0)
+  await assert.rejects(start.finish(JSON.parse(frames[0])), 'the decoy opens nothing')
+  // A pairing attempt on the direct port: refused, even with a valid code.
+  const p = new WebSocket(`ws://127.0.0.1:${direct.port}/v1/client?host=x`)
+  const closed = new Promise<void>((r) => (p.onclose = () => r()))
+  await new Promise<void>((r) => (p.onopen = () => r()))
+  p.send(JSON.stringify({ t: 'pair', ce: 'x', box: 'y' }))
+  await closed
+  assert.equal(clients.length, 0)
+  ws.close()
+  direct.close()
+  host.stop()
+})
