@@ -20,6 +20,7 @@ import { generateKeyPair, hostIdFor } from '../protocol/crypto.ts'
 import { pairingLink, type Approval, type ChatItem, type HostMessage } from '../protocol/messages.ts'
 import { FAKE_FRAME } from './fake-frame.ts'
 import { RelayHost, type PairedClient } from '../protocol/session.ts'
+import { startDirectServer } from '../protocol/direct-server.ts'
 
 const NAME = process.env.FAKE_HOST_NAME || 'Test Mac'
 const out = (o: object): void => void process.stdout.write(JSON.stringify(o) + '\n')
@@ -158,6 +159,10 @@ const claudeChat: HostMessage = { t: 'chat', pane: CLAUDE, items: chat, reset: t
           model: 'claude-opus-5-5', context: { used: 124_000, limit: 200_000 },
           models: [{ label: 'Opus', command: '/model opus' }, { label: 'Sonnet', command: '/model sonnet' }, { label: 'Haiku', command: '/model haiku' }] }
 
+// A UI suite hands its pairing links out at the start and uses the last ones over ten
+// minutes later: they must still work then.
+const PAIRING_MS = 60 * 60_000
+
 async function main(): Promise<void> {
   const url = await startRelay()
   const clients: PairedClient[] = []
@@ -174,11 +179,11 @@ async function main(): Promise<void> {
       clients.push(c)
       out({ event: 'paired', name: c.name })
       // Codes are one-time: offer the next device a fresh one.
-      out({ event: 'ready', relay: url, link: pairingLink(host.newPairing(10 * 60_000)) })
+      out({ event: 'ready', relay: url, link: pairingLink(host.newPairing(PAIRING_MS)) })
     },
     onSession: (conn, client) => {
       if (!client) return
-      out({ event: 'session', name: client.name })
+      out({ event: 'session', name: client.name, ...(host.isDirect(conn) && { direct: true }) })
       void host.send(conn, state)
       void host.send(conn, approvals)
       if (moved) void host.send(conn, { t: 'relay-move', relay: moved.url })
@@ -424,11 +429,24 @@ async function main(): Promise<void> {
     there.start()
     moved = { url: url2, host: there }
   }
+  // FAKE_HOST_DIRECT: direct connections too, offered in the state: =1 on this machine's
+  // loopback, =lan on its network addresses (as a Mac offers them; a simulator's app then
+  // connects as a phone would). A stdin line {"closeDirect":true} drops it (and its
+  // connections), as a device leaving the network.
+  let direct: Awaited<ReturnType<typeof startDirectServer>> | null = null
+  if (process.env.FAKE_HOST_DIRECT) {
+    const lan = process.env.FAKE_HOST_DIRECT === 'lan'
+    direct = await startDirectServer(() => host, 0, lan ? '0.0.0.0' : '127.0.0.1')
+    ;(state as Extract<HostMessage, { t: 'state' }>).direct = lan ? direct.urls() : [`ws://127.0.0.1:${direct.port}`]
+    out({ event: 'direct', urls: (state as Extract<HostMessage, { t: 'state' }>).direct })
+  }
   for (let i = 0; i < 100 && !host.connected; i++) await new Promise((r) => setTimeout(r, 50))
-  out({ event: 'ready', relay: url, link: pairingLink(host.newPairing(10 * 60_000)) })
+  out({ event: 'ready', relay: url, link: pairingLink(host.newPairing(PAIRING_MS)) })
   createInterface({ input: process.stdin }).on('line', (line) => {
     try {
-      void host.send('all', JSON.parse(line))
+      const msg = JSON.parse(line)
+      if (msg.closeDirect) return void direct?.close()
+      void host.send('all', msg)
     } catch {}
   })
   const quit = (): void => {
