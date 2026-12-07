@@ -307,6 +307,10 @@ export type HostMessage =
     }
   /** An `upload` arrived whole and was saved (or why not): `text` can now name it in `files`. */
   | { t: 'uploaded'; id: string; error?: string }
+  /** The answer to a `tickets` request (same `rid`): what the op asked for, or `error`. */
+  | ({ t: 'tickets'; rid: string; error?: string } & TicketsAnswer)
+  /** The answer to a `kb` request (same `rid`). */
+  | ({ t: 'kb'; rid: string; error?: string } & KBAnswer)
   | { t: 'error'; message: string }
   | { t: 'pong' }
 
@@ -471,6 +475,129 @@ export type WebOp =
   /** Close the extension window being shown (back to the page). */
   | { op: 'close-surface' }
 
+// --- Tickets and the knowledge base ------------------------------------------------------
+//
+// Convoke's own tickets and KB (convoke-cli's `work` package), synced with a tracker such as
+// Taskmaster where a stream is bound to one. A stream's binding ("taskmaster:CONVOKE", or
+// "convoke:T" for local) decides which space (tickets) or container (KB) it shows.
+
+export type TicketStatus = 'open' | 'in_progress' | 'blocked' | 'done' | 'cancelled'
+
+/** A ticket in a list: no body, notes or history. `unsynced`: changed here, not yet sent to its tracker. */
+export interface TicketSummary {
+  id: string
+  space: string
+  type?: string
+  title: string
+  status: TicketStatus
+  assignee?: string
+  due?: string
+  review?: string
+  labels?: string[]
+  parent?: string
+  streams?: string[]
+  /** How many notes it has. */
+  notes?: number
+  rank?: string
+  updated: number
+  unsynced?: boolean
+}
+
+export interface TicketNote {
+  at: number
+  by?: string
+  text: string
+  pending?: boolean
+}
+
+/** A change in a ticket's history: a field from → to, or a note on what happened (a conflict, say). */
+export interface TicketEvent {
+  at: number
+  by?: string
+  field?: string
+  from?: string
+  to?: string
+  note?: string
+}
+
+export interface Ticket extends Omit<TicketSummary, 'notes'> {
+  body?: string
+  links?: { id: string; relation: string }[]
+  notes?: TicketNote[]
+  history?: TicketEvent[]
+  created: number
+  syncError?: string
+}
+
+export interface KBDocSummary {
+  container: string
+  path: string
+  title: string
+  tags?: string[]
+  updated: number
+  unsynced?: boolean
+}
+
+export interface KBDoc extends KBDocSummary {
+  body?: string
+  created: number
+  history?: TicketEvent[]
+  syncError?: string
+}
+
+export interface KBHit extends KBDocSummary {
+  score: number
+  /** "words", "meaning" or "both". */
+  by: string
+  snippet?: string
+}
+
+/** Where a list came from: the binding, whether it's the stream's own (else the default), and its sync. */
+interface BindingInfo {
+  own?: boolean
+  /** When it last synced with its tracker (ms), and why the last sync failed. */
+  synced?: number
+  syncError?: string
+  /** The integrations there are ("convoke" first: local). */
+  providers?: string[]
+  /** For `projects`: what an integration offers to bind to. */
+  projects?: { id: string; title?: string }[]
+}
+
+export type TicketsAnswer = BindingInfo & { space?: string; tickets?: TicketSummary[]; ticket?: Ticket }
+export type KBAnswer = BindingInfo & { container?: string; docs?: KBDocSummary[]; doc?: KBDoc; hits?: KBHit[] }
+
+/**
+ * A request about tickets. `stream`: that stream's binding (none: the default). A view-only
+ * device gets an `error` for anything that changes something.
+ */
+export type TicketsRequest =
+  /** The space's active tickets (`all`: every status). Syncs first if it's been a while (`offline`: not). */
+  | { op: 'list'; stream?: string; all?: boolean; offline?: boolean }
+  /** Sync now, then as `list`. */
+  | { op: 'sync'; stream?: string; all?: boolean }
+  | { op: 'show'; id: string; stream?: string }
+  | { op: 'create'; stream?: string; title: string; body?: string; status?: TicketStatus; parent?: string }
+  /** Only the fields given change; '' clears a date, assignee or parent. */
+  | { op: 'update'; id: string; fields: Partial<Pick<Ticket, 'title' | 'body' | 'status' | 'assignee' | 'due' | 'review' | 'labels' | 'parent' | 'streams'>> }
+  | { op: 'note'; id: string; text: string }
+  /** Put a ticket with the stream (on), or take it off. */
+  | { op: 'link'; id: string; stream: string; on: boolean }
+  /** Bind the stream (no stream: the default) to "provider:project"; '' clears it. */
+  | { op: 'use'; stream?: string; binding: string }
+  /** The projects an integration offers. */
+  | { op: 'projects'; provider: string }
+
+export type KBRequest =
+  | { op: 'list'; stream?: string; container?: string; prefix?: string; offline?: boolean }
+  | { op: 'sync'; stream?: string; container?: string }
+  | { op: 'read'; stream?: string; container?: string; path: string }
+  | { op: 'search'; stream?: string; container?: string; query: string }
+  /** Create or replace (title, body), or `append` to the end. */
+  | { op: 'write'; stream?: string; container?: string; path: string; title?: string; body?: string; append?: string }
+  | { op: 'use'; stream?: string; binding: string }
+  | { op: 'projects'; provider: string }
+
 /** The most of a response body one `http-res` carries (before base64). */
 export const HTTP_CHUNK_BYTES = 512 * 1024
 
@@ -538,6 +665,10 @@ export type ClientMessage =
    */
   | { t: 'decide'; id: string; allow: boolean; answers?: Record<string, string>; files?: Record<string, string[]> }
   | { t: 'ping' }
+  /** Tickets (answered with a `tickets` message, same `rid`). */
+  | ({ t: 'tickets'; rid: string } & TicketsRequest)
+  /** The knowledge base (answered with a `kb` message, same `rid`). */
+  | ({ t: 'kb'; rid: string } & KBRequest)
   /**
    * How to wake this device when it isn't connected: its id at a Convoke push service
    * (`service`, an https URL). The Mac posts the id there; the device shows a content-free
