@@ -53,6 +53,9 @@ export interface RemoteStream {
   id: string
   name: string
   tabs: RemoteTab[]
+  /** Its colors (#rgb / #rrggbb): background and text; the text, when absent, is whichever reads on it. */
+  bg?: string
+  fg?: string
 }
 
 /** A permission request from an agent integration, answerable from any device. */

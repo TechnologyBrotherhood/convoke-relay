@@ -80,7 +80,7 @@ const state: HostMessage = {
       ]
     },
     // A tab split in two (side by side): each split closes on its own.
-    { id: 'other', name: 'Other one', tabs: [{ id: 4, focused: 14, layout: { dir: 'row', ratio: 0.5, a: { pane: 14 }, b: { pane: 15 } }, panes: [
+    { id: 'other', name: 'Other one', bg: '#3a9d5d', tabs: [{ id: 4, focused: 14, layout: { dir: 'row', ratio: 0.5, a: { pane: 14 }, b: { pane: 15 } }, panes: [
       { id: 14, kind: 'terminal', title: 'npm run dev', cwd: '/Users/me/code/site' },
       { id: 15, kind: 'terminal', title: 'tail -f server.log', cwd: '/Users/me/code/site' }
     ] }, { id: 5, focused: LONG, panes: [{ id: LONG, kind: 'terminal', title: 'A long conversation', cwd: '/Users/me/code/site', agent: 'claude' }] }] }
