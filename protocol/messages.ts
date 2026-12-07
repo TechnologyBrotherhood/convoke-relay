@@ -275,6 +275,10 @@ export type HostMessage =
   | { t: 'broadcasted'; sent: number; skipped: number }
   /** Token usage, estimated API-equivalent cost, and subscription limits from this host (answered to `usage`). */
   | { t: 'usage'; report: UsageReport }
+  /** Incremental session-store sync batch (answered to `history-sync`). */
+  | { t: 'history-batch'; host: string; cursor: number; sessions?: HistorySessionRecord[]; chunks?: HistoryChunkRecord[]; events?: HistoryEventRecord[]; more?: boolean }
+  /** Answer to an `ask` query across this host's session store. */
+  | { t: 'ask-result'; rid: string; host: string; query: string; answer: string; hits: AskHit[]; error?: string }
   /** An `upload` arrived whole and was saved (or why not): `text` can now name it in `files`. */
   | { t: 'uploaded'; id: string; error?: string }
   | { t: 'error'; message: string }
@@ -344,6 +348,72 @@ export interface UsageReport {
   byModel: UsageModelRow[]
   byDay: UsageDayRow[]
   limits: UsageLimit[]
+}
+
+export interface HistorySessionRecord {
+  at: number
+  agent: string
+  session?: string
+  transcript: string
+  host?: string
+  stream?: string
+  title?: string
+  cwd?: string
+  pane?: number
+}
+
+export interface HistoryChunkRecord {
+  id: string
+  key: string
+  kind?: string
+  agent?: string
+  turn?: number
+  at: number
+  host?: string
+  stream?: string
+  title?: string
+  cwd?: string
+  url?: string
+  pane?: number
+  text: string
+}
+
+export interface HistoryEventRecord {
+  id?: string
+  at: number
+  kind: 'shell' | 'web' | 'layout' | 'approval' | 'artifact' | 'note'
+  host?: string
+  stream?: string
+  tab?: number
+  pane?: number
+  title?: string
+  cwd?: string
+  command?: string
+  output?: string
+  exit?: number
+  ms?: number
+  url?: string
+  action?: string
+  detail?: string
+  agent?: string
+  secret?: boolean
+  compacted?: boolean
+}
+
+export interface AskHit {
+  ref: string
+  kind: string
+  host?: string
+  stream?: string
+  title?: string
+  cwd?: string
+  url?: string
+  agent?: string
+  pane?: number
+  at: number
+  by: string
+  score: number
+  snippet: string
 }
 
 /**
@@ -420,6 +490,10 @@ export type ClientMessage =
   | { t: 'broadcast' }
   /** Request token usage and rate-limit summary from this host (`days`: 1, 7, 30, or 0 for all). */
   | { t: 'usage'; days?: number }
+  /** Request new session-store records since `since` (ms); answered with `history-batch`. */
+  | { t: 'history-sync'; since?: number; maxBytes?: number }
+  /** Search/ask this host's perpetual session store; answered with `ask-result`. */
+  | { t: 'ask'; rid: string; query: string; kind?: string; host?: string; where?: string; since?: number; limit?: number; lexical?: boolean }
   /** Take a message (as in the chat's `queued`) out of the agent's queue before it reaches the agent. */
   | { t: 'unqueue'; pane: number; text: string }
   /**
