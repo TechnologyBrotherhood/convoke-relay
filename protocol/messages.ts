@@ -290,20 +290,36 @@ export type HostMessage =
   | { t: 'history-batch'; host: string; cursor: number; sessions?: HistorySessionRecord[]; chunks?: HistoryChunkRecord[]; events?: HistoryEventRecord[]; more?: boolean }
   /** Answer to an `ask` query across this host's session store. */
   | { t: 'ask-result'; rid: string; host: string; query: string; answer: string; hits: AskHit[]; error?: string }
-  /** Answer to a `move-commit` or `move-request` (CONVOKE-105 session portability). */
+  /** Preflight answer to `move-check` before pulling a session to this computer (CONVOKE-105). */
+  | {
+      t: 'move-check-result'
+      rid: string
+      ok: boolean
+      error?: string
+      code?: 'not_idle' | 'not_git' | 'lfs' | 'too_large' | 'failed'
+      repoName?: string
+      remoteUrl?: string
+      branch?: string
+      headSha?: string
+      unpushed?: number
+      dirtyFiles?: number
+      untracked?: number
+      estimatedSize?: number
+      stream?: string
+      title?: string
+      agent?: string
+    }
+  /** One gzipped base64 chunk of a MovePackage streamed from the source host during `move-pull`. */
+  | { t: 'move-chunk'; rid: string; seq: number; total: number; data: string }
+  /** Final answer after `move-pull` chunks (or error if packing failed). */
   | {
       t: 'move-result'
       rid: string
       ok: boolean
       error?: string
-      code?: 'not_idle' | 'not_git' | 'lfs' | 'too_large' | 'repo_missing' | 'diverged' | 'failed'
-      host?: string
-      hostName?: string
+      code?: 'not_idle' | 'not_git' | 'lfs' | 'too_large' | 'failed'
       stream?: string
-      tab?: number
-      pane?: number
-      worktree?: string
-      mode?: 'resume' | 'handoff'
+      title?: string
     }
   /** An `upload` arrived whole and was saved (or why not): `text` can now name it in `files`. */
   | { t: 'uploaded'; id: string; error?: string }
@@ -647,12 +663,12 @@ export type ClientMessage =
   | { t: 'history-sync'; since?: number; maxBytes?: number }
   /** Search/ask this host's perpetual session store; answered with `ask-result`. */
   | { t: 'ask'; rid: string; query: string; kind?: string; host?: string; where?: string; since?: number; limit?: number; lexical?: boolean }
-  /** One gzipped base64 chunk of a MovePackage transferred host-to-host (CONVOKE-105). */
-  | { t: 'move-chunk'; rid: string; seq: number; total: number; data: string }
-  /** Finalize an uploaded MovePackage on the destination host; answered with `move-result`. */
-  | { t: 'move-commit'; rid: string; stream: string; title: string; allowClone?: boolean }
-  /** Ask this host to move one of its panes to another paired host; answered with `move-result`. */
-  | { t: 'move-request'; rid: string; pane: number; targetHost: string; allowClone?: boolean }
+  /** Preflight a pane on this host before pulling it to the requesting computer (CONVOKE-105). */
+  | { t: 'move-check'; rid: string; pane: number }
+  /** Pack and stream a pane's MovePackage (`move-chunk`s then `move-result`) to the requesting computer. */
+  | { t: 'move-pull'; rid: string; pane: number }
+  /** Mark a pane on this host as moved (read-only) after the requesting computer finished unpacking it. */
+  | { t: 'move-mark'; pane: number; movedTo: MovedTo }
   /** Take a message (as in the chat's `queued`) out of the agent's queue before it reaches the agent. */
   | { t: 'unqueue'; pane: number; text: string }
   /**
