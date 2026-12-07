@@ -30,6 +30,17 @@ export interface RemotePane {
   working?: boolean
   /** Ports something in this terminal listens on (a dev server): open them with `http`. */
   ports?: number[]
+  /** Set when this session was moved to another host (CONVOKE-105): the source pane is read-only. */
+  movedTo?: MovedTo
+}
+
+export interface MovedTo {
+  host: string
+  hostName?: string
+  stream?: string
+  tab?: number
+  pane?: number
+  at: number
 }
 
 export interface RemoteTab {
@@ -279,6 +290,21 @@ export type HostMessage =
   | { t: 'history-batch'; host: string; cursor: number; sessions?: HistorySessionRecord[]; chunks?: HistoryChunkRecord[]; events?: HistoryEventRecord[]; more?: boolean }
   /** Answer to an `ask` query across this host's session store. */
   | { t: 'ask-result'; rid: string; host: string; query: string; answer: string; hits: AskHit[]; error?: string }
+  /** Answer to a `move-commit` or `move-request` (CONVOKE-105 session portability). */
+  | {
+      t: 'move-result'
+      rid: string
+      ok: boolean
+      error?: string
+      code?: 'not_idle' | 'not_git' | 'lfs' | 'too_large' | 'repo_missing' | 'diverged' | 'failed'
+      host?: string
+      hostName?: string
+      stream?: string
+      tab?: number
+      pane?: number
+      worktree?: string
+      mode?: 'resume' | 'handoff'
+    }
   /** An `upload` arrived whole and was saved (or why not): `text` can now name it in `files`. */
   | { t: 'uploaded'; id: string; error?: string }
   | { t: 'error'; message: string }
@@ -494,6 +520,12 @@ export type ClientMessage =
   | { t: 'history-sync'; since?: number; maxBytes?: number }
   /** Search/ask this host's perpetual session store; answered with `ask-result`. */
   | { t: 'ask'; rid: string; query: string; kind?: string; host?: string; where?: string; since?: number; limit?: number; lexical?: boolean }
+  /** One gzipped base64 chunk of a MovePackage transferred host-to-host (CONVOKE-105). */
+  | { t: 'move-chunk'; rid: string; seq: number; total: number; data: string }
+  /** Finalize an uploaded MovePackage on the destination host; answered with `move-result`. */
+  | { t: 'move-commit'; rid: string; stream: string; title: string; allowClone?: boolean }
+  /** Ask this host to move one of its panes to another paired host; answered with `move-result`. */
+  | { t: 'move-request'; rid: string; pane: number; targetHost: string; allowClone?: boolean }
   /** Take a message (as in the chat's `queued`) out of the agent's queue before it reaches the agent. */
   | { t: 'unqueue'; pane: number; text: string }
   /**
