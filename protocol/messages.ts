@@ -56,6 +56,8 @@ export interface RemoteStream {
   /** Its colors (#rgb / #rrggbb): background and text; the text, when absent, is whichever reads on it. */
   bg?: string
   fg?: string
+  /** A bar of this color (#rgb / #rrggbb) at its left edge. */
+  bar?: string
 }
 
 /** A permission request from an agent integration, answerable from any device. */
