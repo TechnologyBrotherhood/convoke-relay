@@ -250,3 +250,76 @@ test('direct: an unknown device gets nothing it can use, and pairing is not offe
   direct.close()
   host.stop()
 })
+
+test('direct-first: connects directly from remembered addresses even when the relay is unreachable', async () => {
+  const { startDirectServer } = await import('../protocol/direct-server.ts')
+  const { host, received } = await startHost({ keyBound: true })
+  const direct = await startDirectServer(() => host, 0, '127.0.0.1')
+  const url = `ws://127.0.0.1:${direct.port}`
+  const identity = await pairWithHost(await generateKeyPair(), host.newPairing(), 'Other Mac')
+  // Disconnect the host from the relay too: the direct link needs no relay at all.
+  host.stop()
+
+  const got: HostMessage[] = []
+  const via: string[] = []
+  const saved: string[][] = []
+  let status = ''
+  const client = new RelayClient({
+    identity: { ...identity, relay: 'http://127.0.0.1:1', direct: ['ws://127.0.0.1:1', url] },
+    onMessage: (m) => got.push(m),
+    onStatus: (s) => (status = s),
+    onTransport: (t) => via.push(t),
+    onDirectUrls: (urls) => saved.push(urls)
+  })
+  client.start()
+  await until(() => status === 'online' && client.direct === url, 5000)
+  await until(() => host.sessions().length === 1 && host.isDirect(host.sessions()[0].conn))
+  assert.deepEqual(via, ['direct'])
+  // The working direct URL is promoted to the front for next time.
+  assert.equal(saved.at(-1)?.[0], url)
+  await client.send({ t: 'text', pane: 7, text: 'no relay needed', submit: true })
+  await until(() => received.some((r) => r.msg.t === 'text' && r.msg.text === 'no relay needed'))
+  await host.send(host.sessions()[0].conn, { t: 'pong' })
+  await until(() => got.some((m) => m.t === 'pong'))
+
+  client.stop()
+  direct.close()
+})
+
+test('direct-first: falls back quickly to the relay when remembered direct addresses fail', async () => {
+  const { host } = await startHost({ keyBound: true })
+  const identity = await pairWithHost(await generateKeyPair(), host.newPairing(), 'Other Mac')
+  let status = ''
+  const client = new RelayClient({
+    identity: { ...identity, direct: ['ws://127.0.0.1:1'] },
+    onMessage: () => {},
+    onStatus: (s) => (status = s)
+  })
+  const t0 = Date.now()
+  client.start()
+  await until(() => status === 'online', 5000)
+  await until(() => host.sessions().length === 1)
+  assert.equal(client.direct, null)
+  assert.equal(host.isDirect(host.sessions()[0].conn), false)
+  assert.ok(Date.now() - t0 < 3000, 'fallback to relay should not stall')
+  client.stop()
+  host.stop()
+})
+
+test('keepalive: drops a silent connection and reconnects', async () => {
+  const { host } = await startHost({ keyBound: true })
+  const identity = await pairWithHost(await generateKeyPair(), host.newPairing(), 'Other Mac')
+  const statuses: string[] = []
+  const client = new RelayClient({
+    identity,
+    onMessage: () => {},
+    onStatus: (s) => statuses.push(s),
+    // startHost does not reply to ping, so silenceLimitMs triggers cleanly.
+    keepalive: { pingEveryMs: 80, silenceLimitMs: 220 }
+  })
+  client.start()
+  await until(() => statuses.filter((s) => s === 'online').length >= 2, 6000)
+  assert.ok(statuses.includes('offline'), 'silent socket was closed before reconnecting')
+  client.stop()
+  host.stop()
+})
