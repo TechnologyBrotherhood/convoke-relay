@@ -327,6 +327,11 @@ export type HostMessage =
   | ({ t: 'tickets'; rid: string; error?: string } & TicketsAnswer)
   /** The answer to a `kb` request (same `rid`). */
   | ({ t: 'kb'; rid: string; error?: string } & KBAnswer)
+  /**
+   * The answer to a `file` request (same `rid`): the file's text and modification time (ms),
+   * and the path it was found at; or `error`.
+   */
+  | { t: 'file'; rid: string; text?: string; mtime?: number; path?: string; error?: string }
   | { t: 'error'; message: string }
   | { t: 'pong' }
 
@@ -685,6 +690,13 @@ export type ClientMessage =
   | ({ t: 'tickets'; rid: string } & TicketsRequest)
   /** The knowledge base (answered with a `kb` message, same `rid`). */
   | ({ t: 'kb'; rid: string } & KBRequest)
+  /**
+   * A Markdown file on this host, to show read-only (⌘-clicked in one of its terminals on
+   * another Mac). `path` as the terminal showed it: relative to `pane`'s folder if not
+   * absolute, maybe with a `:line` or trailing punctuation. Markdown files only, up to 1 MB;
+   * devices with control only. Answered with a `file` message.
+   */
+  | { t: 'file'; rid: string; op: 'read'; path: string; pane?: number }
   /**
    * How to wake this device when it isn't connected: its id at a Convoke push service
    * (`service`, an https URL). The Mac posts the id there; the device shows a content-free
