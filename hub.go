@@ -87,14 +87,15 @@ const (
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
 type frame struct {
-	T      string `json:"t"`
-	Conn   uint64 `json:"conn,omitempty"`
-	Data   string `json:"data,omitempty"`
-	Secret string `json:"secret,omitempty"`
-	Pub    string `json:"pub,omitempty"`
-	Proof  string `json:"proof,omitempty"`
-	E      string `json:"e,omitempty"`
-	N      string `json:"n,omitempty"`
+	T         string `json:"t"`
+	Conn      uint64 `json:"conn,omitempty"`
+	Data      string `json:"data,omitempty"`
+	Secret    string `json:"secret,omitempty"`
+	Pub       string `json:"pub,omitempty"`
+	Proof     string `json:"proof,omitempty"`
+	E         string `json:"e,omitempty"`
+	N         string `json:"n,omitempty"`
+	Heartbeat bool   `json:"heartbeat,omitempty"`
 }
 
 // conn is one websocket with a dedicated writer goroutine.
@@ -482,7 +483,7 @@ func (h *Hub) ServeHost(w http.ResponseWriter, r *http.Request) {
 
 	go hc.writeLoop(ctx)
 	go hc.pingLoop(ctx, h.limits.PingInterval)
-	hc.sendControl(marshal(frame{T: "ready"}))
+	hc.sendControl(marshal(frame{T: "ready", Heartbeat: true}))
 
 	for {
 		data, err := readText(ctx, ws)
@@ -491,6 +492,10 @@ func (h *Hub) ServeHost(w http.ResponseWriter, r *http.Request) {
 		}
 		var f frame
 		if json.Unmarshal(data, &f) != nil {
+			continue
+		}
+		if f.T == "ping" {
+			hc.sendControl(marshal(frame{T: "pong"}))
 			continue
 		}
 		hc.mu.Lock()

@@ -63,6 +63,8 @@ export interface HostOptions {
   /** The client proved it holds its key (its first record decrypted): only now is it a live device. */
   onVerified?: (conn: number, client: PairedClient) => void
   onStatus: (s: 'connecting' | 'online' | 'offline', detail?: string) => void
+  /** Override keepalive intervals (ms); primarily for tests. */
+  keepalive?: { pingEveryMs?: number; silenceLimitMs?: number }
 }
 
 interface PendingCode {
@@ -109,6 +111,11 @@ export class RelayHost {
   private retry = 0
   private opts: HostOptions
   private nextLocal = LOCAL_CONN_BASE
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private keepaliveTimer: ReturnType<typeof setTimeout> | null = null
+  private lastHeard = 0
+  private lastPing = 0
+  private heartbeatEnforced = false
 
   constructor(opts: HostOptions) {
     this.opts = opts
@@ -152,8 +159,73 @@ export class RelayHost {
 
   stop(): void {
     this.stopped = true
-    this.ws?.close()
+    this.clearTimers()
+    const ws = this.ws
     this.ws = null
+    try {
+      ws?.close()
+    } catch {}
+  }
+
+  /** Reconnect to the relay right away (e.g. after wake from sleep); leaves direct sessions up. */
+  reconnect(): void {
+    if (this.stopped) return
+    this.clearTimers()
+    this.retry = 0
+    const old = this.ws
+    this.ws = null
+    for (const [conn, st] of [...this.conns]) if (!st.local) this.end(conn)
+    try {
+      old?.close()
+    } catch {}
+    this.connect()
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.keepaliveTimer) {
+      clearTimeout(this.keepaliveTimer)
+      this.keepaliveTimer = null
+    }
+  }
+
+  private startKeepalive(ws: WebSocket): void {
+    if (this.keepaliveTimer) {
+      clearTimeout(this.keepaliveTimer)
+      this.keepaliveTimer = null
+    }
+    const pingEvery = this.opts.keepalive?.pingEveryMs ?? PING_EVERY_MS
+    const silenceLimit = this.opts.keepalive?.silenceLimitMs ?? SILENCE_LIMIT_MS
+    const stepMs = Math.max(25, Math.min(pingEvery, Math.floor(silenceLimit / 3)))
+    const now = Date.now()
+    this.lastHeard = now
+    this.lastPing = now
+    const tick = (): void => {
+      if (this.stopped || this.ws !== ws) return
+      const t = Date.now()
+      if (this.heartbeatEnforced && t - this.lastHeard >= silenceLimit) {
+        try {
+          ws.close()
+        } catch {}
+        return
+      }
+      if (t - this.lastPing >= pingEvery && ws.readyState === WebSocket.OPEN) {
+        this.lastPing = t
+        try {
+          ws.send(JSON.stringify({ t: 'ping' }))
+        } catch {
+          try {
+            ws.close()
+          } catch {}
+          return
+        }
+      }
+      this.keepaliveTimer = setTimeout(tick, stepMs)
+    }
+    this.keepaliveTimer = setTimeout(tick, stepMs)
   }
 
   get connected(): boolean {
@@ -215,33 +287,62 @@ export class RelayHost {
 
   private connect(): void {
     if (this.stopped) return
+    this.clearTimers()
+    this.heartbeatEnforced = false
     this.opts.onStatus('connecting')
     const ws = new WebSocket(wsUrl(this.opts.relay, `/v1/host?id=${encodeURIComponent(this.opts.hostId)}`))
     this.ws = ws
+    let ready = false
+    const deadline = setTimeout(() => {
+      if (!ready && this.ws === ws) {
+        try {
+          ws.close()
+        } catch {}
+      }
+    }, CLIENT_HANDSHAKE_TIMEOUT_MS)
     // A key-bound id answers the relay's challenge with a proof of the key; any other id
     // presents its secret straight away.
     const keyBound = isKeyBoundHostId(this.opts.hostId)
     ws.onopen = () => {
+      if (this.ws !== ws) return
       if (!keyBound) ws.send(JSON.stringify({ t: 'auth', secret: this.opts.hostSecret }))
     }
     // Frames are handled one at a time, in arrival order: handling awaits crypto, and a
     // later frame must never overtake an earlier one.
     let frames: Promise<void> = Promise.resolve()
-    ws.onmessage = (ev) => (frames = frames.then(() => this.onFrame(String(ev.data))).catch(() => {}))
-    ws.onclose = (ev) => {
+    ws.onmessage = (ev) => {
       if (this.ws !== ws) return
+      this.lastHeard = Date.now()
+      return (frames = frames
+        .then(() => {
+          if (this.ws !== ws) return
+          return this.onFrame(String(ev.data), () => {
+            ready = true
+            clearTimeout(deadline)
+          })
+        })
+        .catch(() => {}))
+    }
+    ws.onclose = (ev) => {
+      clearTimeout(deadline)
+      if (this.ws !== ws) return
+      this.clearTimers()
       // The relay's connections end with it; direct ones don't need it.
       for (const [conn, st] of [...this.conns]) if (!st.local) this.end(conn)
       this.ws = null
       this.opts.onStatus('offline', ev.code === 4403 ? 'host id claimed by another key' : ev.reason || `closed (${ev.code})`)
       if (this.stopped || ev.code === 4403) return
       const delay = Math.min(30_000, 1000 * 2 ** this.retry++) * (0.75 + Math.random() / 2)
-      setTimeout(() => this.connect(), delay)
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null
+        this.connect()
+      }, delay)
     }
+    ws.onerror = () => {}
   }
 
-  private async onFrame(text: string): Promise<void> {
-    let f: { t: string; conn?: number; data?: string; e?: string; n?: string }
+  private async onFrame(text: string, onReady?: () => void): Promise<void> {
+    let f: { t: string; conn?: number; data?: string; e?: string; n?: string; heartbeat?: boolean }
     try {
       f = JSON.parse(text)
     } catch {
@@ -255,8 +356,15 @@ export class RelayHost {
       return
     }
     if (f.t === 'ready') {
+      onReady?.()
       this.retry = 0
+      this.heartbeatEnforced = f.heartbeat === true
+      if (this.ws) this.startKeepalive(this.ws)
       this.opts.onStatus('online')
+      return
+    }
+    if (f.t === 'pong') {
+      this.heartbeatEnforced = true
       return
     }
     if (f.conn === undefined) return

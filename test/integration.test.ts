@@ -323,3 +323,50 @@ test('keepalive: drops a silent connection and reconnects', async () => {
   client.stop()
   host.stop()
 })
+
+test('heartbeat: host stays online on relay ping/pong and direct server reaps silent sockets', async () => {
+  const { startDirectServer } = await import('../protocol/direct-server.ts')
+  const { createConnection } = await import('node:net')
+  const key = await generateKeyPair()
+  const hostId = await hostIdFor(key.publicKey)
+  const statuses: string[] = []
+  const host = new RelayHost({
+    relay: RELAY,
+    hostId,
+    hostSecret: 'ignored',
+    hostName: 'Heartbeat Mac',
+    key,
+    clients: () => [],
+    onPaired: () => {},
+    onMessage: () => {},
+    onSession: () => {},
+    onStatus: (s) => statuses.push(s),
+    keepalive: { pingEveryMs: 80, silenceLimitMs: 250 }
+  })
+  host.start()
+  await until(() => statuses.at(-1) === 'online', 5000)
+  // Stays online well past silenceLimitMs because hub.go replies {t:'pong'} to {t:'ping'}.
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(statuses.filter((s) => s === 'offline').length, 0, 'relay heartbeat keeps host online')
+
+  // Direct server reaps a silent upgraded socket that ignores RFC 6455 pings.
+  const direct = await startDirectServer(() => host, 0, '127.0.0.1', { pingEveryMs: 80, silenceLimitMs: 220 })
+  const closed = new Promise<void>((resolve) => {
+    const raw = createConnection({ host: '127.0.0.1', port: direct.port }, () => {
+      raw.write(
+        `GET /v1/client?host=${hostId} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`
+      )
+    })
+    raw.on('data', () => {}) // drain without answering pings
+    raw.on('close', () => resolve())
+  })
+  const t0 = Date.now()
+  await Promise.race([
+    closed,
+    new Promise<never>((_, rej) => setTimeout(() => rej(new Error('silent direct socket was not reaped')), 3000))
+  ])
+  assert.ok(Date.now() - t0 < 2500)
+
+  direct.close()
+  host.stop()
+})

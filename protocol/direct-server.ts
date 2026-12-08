@@ -12,6 +12,10 @@ import type { RelayHost } from './session.ts'
 /** The largest frame accepted (a sealed record is far smaller). */
 const MAX_FRAME = 4 << 20
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+/** Send an RFC 6455 Ping frame this often on each direct socket. */
+const DIRECT_PING_EVERY_MS = 20_000
+/** Drop a direct socket if nothing (not even a Pong) arrives for this long. */
+const DIRECT_SILENCE_LIMIT_MS = 45_000
 
 export interface DirectServer {
   /** The port it listens on. */
@@ -25,7 +29,15 @@ export interface DirectServer {
  * Listen for direct connections on `port` (0: any free one), handing each to the host.
  * Resolves once listening.
  */
-export function startDirectServer(host: () => RelayHost | null, port = 0, listenOn = '0.0.0.0'): Promise<DirectServer> {
+export function startDirectServer(
+  host: () => RelayHost | null,
+  port = 0,
+  listenOn = '0.0.0.0',
+  keepalive?: { pingEveryMs?: number; silenceLimitMs?: number }
+): Promise<DirectServer> {
+  const pingEvery = keepalive?.pingEveryMs ?? DIRECT_PING_EVERY_MS
+  const silenceLimit = keepalive?.silenceLimitMs ?? DIRECT_SILENCE_LIMIT_MS
+  const stepMs = Math.max(25, Math.min(pingEvery, Math.floor(silenceLimit / 3)))
   const sockets = new Set<Duplex>()
   const server: Server = createServer((_req, res) => {
     res.writeHead(426, { 'content-type': 'text/plain' })
@@ -55,9 +67,27 @@ export function startDirectServer(host: () => RelayHost | null, port = 0, listen
     }
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
     sockets.add(socket)
+    let lastHeard = Date.now()
+    let lastPing = lastHeard
+    let heartbeat: ReturnType<typeof setTimeout> | null = null
+    const tick = (): void => {
+      if (!open || socket.destroyed) return
+      const now = Date.now()
+      if (now - lastHeard >= silenceLimit) {
+        socket.destroy()
+        return
+      }
+      if (now - lastPing >= pingEvery) {
+        lastPing = now
+        socket.write(encode(0x9, Buffer.alloc(0)))
+      }
+      heartbeat = setTimeout(tick, stepMs)
+    }
+    heartbeat = setTimeout(tick, stepMs)
     let buf = Buffer.alloc(0)
     let message: Buffer[] = []
     socket.on('data', (chunk: Buffer) => {
+      lastHeard = Date.now()
       buf = Buffer.concat([buf, chunk])
       for (;;) {
         const f = decode(buf)
@@ -69,6 +99,7 @@ export function startDirectServer(host: () => RelayHost | null, port = 0, listen
           if (!socket.destroyed) socket.write(encode(0xa, f.payload))
           continue
         }
+        if (f.op === 0xa) continue
         if (f.op === 0x1 || f.op === 0x0) {
           message.push(f.payload)
           if (message.reduce((n, b) => n + b.length, 0) > MAX_FRAME) return socket.destroy()
@@ -82,6 +113,10 @@ export function startDirectServer(host: () => RelayHost | null, port = 0, listen
     })
     const gone = (): void => {
       open = false
+      if (heartbeat) {
+        clearTimeout(heartbeat)
+        heartbeat = null
+      }
       sockets.delete(socket)
       local.closed()
     }
