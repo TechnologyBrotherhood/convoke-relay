@@ -105,6 +105,10 @@ func routes(hub *Hub, webDir string) http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /v1/host", hub.ServeHost)
 	mux.HandleFunc("GET /v1/client", hub.ServeClient)
+	codes := NewCodes(hub.clientIP)
+	mux.HandleFunc("POST /v1/code", codes.Post)
+	mux.HandleFunc("GET /v1/code/{slot}", codes.Get)
+	mux.HandleFunc("DELETE /v1/code/{slot}", codes.Delete)
 	if webDir != "" {
 		files := http.FileServer(http.Dir(webDir))
 		mux.Handle("GET /", securityHeaders(noListing(files)))

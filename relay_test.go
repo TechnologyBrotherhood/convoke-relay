@@ -856,3 +856,87 @@ func TestTrustedProxiesChooseWhoseForwardedAddressCounts(t *testing.T) {
 		}
 	}
 }
+
+func TestPairingCodeMailbox(t *testing.T) {
+	srv := newTestRelay(t, nil)
+	c := srv.Client()
+	post := func(body string) (*http.Response, map[string]any) {
+		resp, err := c.Post(srv.URL+"/v1/code", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+	resp, made := post(`{"box":"sealed-bytes","ttl":300}`)
+	slot := int(made["slot"].(float64))
+	if resp.StatusCode != 201 || slot < 10 || slot > 99 || made["delete"] == "" {
+		t.Fatalf("post: %d %v", resp.StatusCode, made)
+	}
+	get := func(slot int) (int, string) {
+		resp, err := c.Get(fmt.Sprintf("%s/v1/code/%d", srv.URL, slot))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]string
+		json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out["box"]
+	}
+	// Anyone may fetch it (it's sealed), as often as they like until it goes.
+	for i := 0; i < 2; i++ {
+		if code, box := get(slot); code != 200 || box != "sealed-bytes" {
+			t.Fatalf("get: %d %q", code, box)
+		}
+	}
+	del := func(slot int, tok string) int {
+		req, _ := http.NewRequest("DELETE", fmt.Sprintf("%s/v1/code/%d", srv.URL, slot), nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode
+	}
+	if code := del(slot, "not-the-token"); code != 403 {
+		t.Fatalf("delete with the wrong token: %d", code)
+	}
+	if code := del(slot, made["delete"].(string)); code != 204 {
+		t.Fatalf("delete: %d", code)
+	}
+	if code, _ := get(slot); code != 404 {
+		t.Fatalf("after delete: %d", code)
+	}
+	// Too big, or nothing: refused. Too many from one address: refused.
+	if resp, _ := post(`{"box":"` + strings.Repeat("x", 5000) + `"}`); resp.StatusCode != 400 {
+		t.Fatalf("too big: %d", resp.StatusCode)
+	}
+	if resp, _ := post(`{}`); resp.StatusCode != 400 {
+		t.Fatalf("empty: %d", resp.StatusCode)
+	}
+	for i := 0; i < maxCodesPerIP; i++ {
+		post(`{"box":"b"}`)
+	}
+	if resp, _ := post(`{"box":"b"}`); resp.StatusCode != 429 {
+		t.Fatalf("one address's limit: %d", resp.StatusCode)
+	}
+}
+
+func TestPairingCodeExpires(t *testing.T) {
+	codes := NewCodes(func(*http.Request) string { return "1.2.3.4" })
+	clock := time.Now()
+	codes.now = func() time.Time { return clock }
+	rec := httptest.NewRecorder()
+	codes.Post(rec, httptest.NewRequest("POST", "/v1/code", strings.NewReader(`{"box":"b","ttl":60}`)))
+	var made map[string]any
+	json.Unmarshal(rec.Body.Bytes(), &made)
+	slot := fmt.Sprint(int(made["slot"].(float64)))
+	clock = clock.Add(61 * time.Second)
+	req := httptest.NewRequest("GET", "/v1/code/"+slot, nil)
+	req.SetPathValue("slot", slot)
+	rec = httptest.NewRecorder()
+	codes.Get(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("expired: %d", rec.Code)
+	}
+}

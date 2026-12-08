@@ -1,7 +1,8 @@
 // Known-answer vectors from the TypeScript protocol, for other implementations (the
 // iOS app's ConvokeKit, and convoke-cli in Go) to reproduce byte for byte:
 // node test/vectors.ts > vectors.json
-import { b64u, Channel, derivePairingPsk, hostFingerprint, hostIdFor, keyId, MLKEM768_CT_BYTES, MLKEM768_PUB_BYTES, openPush, sealPush, sessionKeysV3, unb64u } from '../protocol/crypto.ts'
+import { formatCode, openPairing, sealPairing, WORDS } from '../protocol/paircode.ts'
+import { b64u, sha256, Channel, derivePairingPsk, hostFingerprint, hostIdFor, keyId, MLKEM768_CT_BYTES, MLKEM768_PUB_BYTES, openPush, sealPush, sessionKeysV3, unb64u } from '../protocol/crypto.ts'
 
 const bytes = (n: number, seed: number): Uint8Array<ArrayBuffer> => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff)
 const sendKey = bytes(32, 1)
@@ -66,6 +67,20 @@ const sessionV3 = {
   h2cPsk: b64u(kV3Psk.h2c)
 }
 
+// Pairing by code: a pairing link sealed with six words (fixed salt and nonce), and the
+// word list itself (its SHA-256, lines joined by \n), which every port must have exactly.
+const codeWords = ['maple', 'orbit', 'tiger', 'crisp', 'lunar', 'sword']
+const codeInfo = { relay: 'https://relay.cnvk.si', host: 'hostid0123456789abcdef', hostPub: b64u(bytes(32, 30)), code: b64u(bytes(16, 31)), name: 'Roshan\'s Mac ✓' }
+const codeBox = await sealPairing(codeInfo, codeWords, bytes(16, 32), bytes(12, 33))
+if (JSON.stringify(await openPairing(codeBox, codeWords)) !== JSON.stringify(codeInfo)) throw new Error('pair code vector does not open')
+const pairCode = {
+  words: codeWords,
+  code: formatCode(47, codeWords),
+  info: codeInfo,
+  box: codeBox,
+  wordList: b64u(await sha256(new TextEncoder().encode(WORDS.join('\n')) as Uint8Array<ArrayBuffer>))
+}
+
 process.stdout.write(
   JSON.stringify(
     {
@@ -78,6 +93,7 @@ process.stdout.write(
       records,
       roundTrip: b64u(unb64u(b64u(pub))),
       push,
+      pairCode,
       pairingPsk,
       sessionV3
     },

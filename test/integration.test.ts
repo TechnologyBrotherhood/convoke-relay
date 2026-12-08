@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { b64u, generateKeyPair, hostIdFor, sessionClientStart, unb64u } from '../protocol/crypto.ts'
 import { pairWithHost, RelayClient, RelayHost, type PairedClient } from '../protocol/session.ts'
+import { fetchPairingCode, postPairingCode } from '../protocol/paircode.ts'
 import { UPLOAD_CHUNK_BYTES, type ClientMessage, type HostMessage } from '../protocol/messages.ts'
 
 // RELAY_URL tests an already-running relay (e.g. the deployment, via port-forward);
@@ -369,4 +370,18 @@ test('heartbeat: host stays online on relay ping/pong and direct server reaps si
 
   direct.close()
   host.stop()
+})
+
+test('pairing by code: the link sealed with six words, parked on the relay, fetched and opened', async () => {
+  const info = { relay: RELAY, host: 'hostid-for-a-code-test', hostPub: b64u(new Uint8Array(32).fill(7)), code: b64u(new Uint8Array(16).fill(9)), name: 'Code Mac' }
+  const posted = await postPairingCode(info, 60_000)
+  assert.match(posted.code, /^http:\/\/127\.0\.0\.1:\d+ \d{2,4}(-[a-z]{3,8}){6}$/)
+  assert.deepEqual(await fetchPairingCode(posted.code), info)
+  // Mistyped: a word wrong, or the slot.
+  const words = posted.code.split(' ')[1].split('-')
+  const wrongWord = posted.code.replace(words[6], words[6] === 'zoo' ? 'abandon' : 'zoo')
+  await assert.rejects(fetchPairingCode(wrongWord), /don't open/)
+  // Taken back (paired, or stopped): gone.
+  await posted.remove()
+  await assert.rejects(fetchPairingCode(posted.code), /No such code/)
 })
